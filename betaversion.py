@@ -12,6 +12,7 @@ from google import genai
 app = Flask(__name__)
 load_dotenv()
 app.secret_key = os.getenv("SECRET_KEY")
+app.config["DATABASE_PATH"] = os.getenv("DATABASE_PATH", "eka_ai.db")
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 app.config["SESSION_COOKIE_SECURE"] = True
 app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -57,13 +58,13 @@ def generate_ai_response(prompt, json_mode=False):
             return response.text.strip()
 
         except Exception as e:
-            print(f"{model} failed: {e}")
+            app.logger.warning("AI model call failed (model=%s, category=%s)", model, type(e).__name__)
             last_error = e
 
     raise Exception(f"Sorry For inconvenience we are experiencing technical difficulties: {last_error}")
 
 def get_db():
-    conn = sqlite3.connect("eka_ai.db")
+    conn = sqlite3.connect(app.config.get("DATABASE_PATH", "eka_ai.db"))
     conn.row_factory = sqlite3.Row
     return conn
 def load_memory(user_email):
@@ -170,6 +171,7 @@ def save_study_planner(
 
     conn.commit()
     conn.close()
+    return True
 def load_study_planner(user_email):
     conn = get_db()
     cur = conn.cursor()
@@ -403,6 +405,11 @@ CREATE TABLE IF NOT EXISTS study_planner(
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )
 """)
+    # Supports the dashboard's per-goal task lookup and stable roadmap ordering.
+    cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_tasks_goal_order
+    ON tasks(goal_id, task_order, due_date, id)
+    """)
     cur.execute("""
     CREATE TABLE IF NOT EXISTS study_sessions(
 
@@ -546,6 +553,88 @@ def get_all_goals(user_email):
         return []
     finally:
         conn.close()
+
+def get_goals_for_user(user_email):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN")
+        cur.execute("SELECT * FROM goals WHERE user_email=? ORDER BY created_at DESC, id DESC", (user_email,))
+        goals = [dict(goal) for goal in cur.fetchall()]
+        if not goals:
+            conn.commit()
+            return []
+
+        tasks_by_goal = {goal["id"]: [] for goal in goals}
+        cur.execute("""
+            SELECT t.*
+            FROM tasks AS t
+            JOIN goals AS g ON g.id = t.goal_id
+            WHERE g.user_email = ?
+            ORDER BY t.goal_id, t.task_order, t.due_date, t.id
+        """, (user_email,))
+        for row in cur.fetchall():
+            tasks_by_goal[row["goal_id"]].append(dict(row))
+
+        for item in goals:
+            item_tasks = tasks_by_goal[item["id"]]
+            history, streak = build_task_completion_history(item_tasks)
+            item["tasks"] = item_tasks
+            item["history"] = history
+            item["streak"] = streak
+        conn.commit()
+        return goals
+    finally:
+        conn.close()
+
+
+def build_task_completion_history(tasks, today=None):
+    """Return seven server-local calendar days and a current-day streak.
+
+    Existing completion timestamps are naive server-local timestamps. Aware
+    timestamps are converted to the server's local timezone before grouping.
+    Missing or malformed timestamps do not contribute to history or streaks.
+    """
+    today = today or datetime.now().astimezone().date()
+    counts = {}
+    for task in tasks:
+        if task.get("status") != "completed" or not task.get("completed_at"):
+            continue
+        try:
+            raw_timestamp = str(task["completed_at"]).strip()
+            if raw_timestamp.endswith("Z"):
+                raw_timestamp = raw_timestamp[:-1] + "+00:00"
+            completed_at = datetime.fromisoformat(raw_timestamp)
+            completed_date = (completed_at.astimezone().date()
+                              if completed_at.tzinfo is not None else completed_at.date())
+        except (TypeError, ValueError, OverflowError):
+            continue
+        counts[completed_date] = counts.get(completed_date, 0) + 1
+
+    history = []
+    for offset in range(6, -1, -1):
+        day = today - timedelta(days=offset)
+        history.append({"date": day.isoformat(), "completed": counts.get(day, 0)})
+    streak = 0
+    cursor_day = today
+    while counts.get(cursor_day, 0):
+        streak += 1
+        cursor_day -= timedelta(days=1)
+    return history, streak
+
+def owned_goal_status(goal_id, user_email):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM goals WHERE id=?", (goal_id,))
+        goal = cur.fetchone()
+        if not goal:
+            return None, 404
+        if goal["user_email"] != user_email:
+            return None, 403
+        return goal, 200
+    finally:
+        conn.close()
 def get_goal(goal_id):
     conn = get_db()
     cur = conn.cursor()
@@ -633,56 +722,6 @@ def archive_goal(goal_id):
         return False
     finally:
         conn.close()
-def delete_goal(goal_id):
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-
-        # Delete study sessions
-        cur.execute("""
-        DELETE FROM study_sessions
-        WHERE goal_id = ?
-        """, (goal_id,))
-
-        # Delete notes
-        cur.execute("""
-        DELETE FROM notes
-        WHERE goal_id = ?
-        """, (goal_id,))
-
-        # Delete tasks
-        cur.execute("""
-        DELETE FROM tasks
-        WHERE goal_id = ?
-        """, (goal_id,))
-
-        # Delete goal stats
-        cur.execute("""
-        DELETE FROM goal_stats
-        WHERE goal_id = ?
-        """, (goal_id,))
-
-        # Finally delete goal
-        cur.execute("""
-        DELETE FROM goals
-        WHERE id = ?
-        """, (goal_id,))
-
-        conn.commit()
-
-        return True
-
-    except Exception as e:
-
-        print(f"Delete Goal Error: {e}")
-        return False
-
-    finally:
-
-        conn.close()
-
 def create_task(
     goal_id,
     title,
@@ -772,13 +811,57 @@ def get_active_goal(user_email):
     finally:
         conn.close()
 
+
+def shared_state_goal_id(cur, user_email):
+    """Choose the one active goal represented by per-user legacy state rows.
+
+    Prefer an exact match to the legacy planner's goal name. Otherwise retain
+    the application's newest active roadmap goal choice, with newest active
+    goal as a fallback for users whose goal has no generated roadmap yet.
+    """
+    cur.execute("""
+        SELECT g.id
+        FROM goals AS g
+        JOIN study_planner AS p ON p.user_email=g.user_email AND p.goal=g.goal_name
+        WHERE g.user_email=? AND g.status='active'
+        ORDER BY g.updated_at DESC, g.id DESC
+        LIMIT 1
+    """, (user_email,))
+    row = cur.fetchone()
+    if row:
+        return row["id"]
+    cur.execute("""
+        SELECT id FROM goals
+        WHERE user_email=? AND status='active' AND roadmap IS NOT NULL AND roadmap!=''
+        ORDER BY updated_at DESC, id DESC LIMIT 1
+    """, (user_email,))
+    row = cur.fetchone()
+    if row:
+        return row["id"]
+    cur.execute("""
+        SELECT id FROM goals WHERE user_email=? AND status='active'
+        ORDER BY updated_at DESC, id DESC LIMIT 1
+    """, (user_email,))
+    row = cur.fetchone()
+    return row["id"] if row else None
+
 def sync_planner_position(user_email, goal_id):
-    task = get_current_task(goal_id)
-    if not task:
-        return None
     conn = get_db()
     cur = conn.cursor()
     try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT id FROM goals WHERE id=? AND user_email=?", (goal_id, user_email))
+        if not cur.fetchone():
+            conn.rollback()
+            return None
+        if shared_state_goal_id(cur, user_email) != goal_id:
+            conn.rollback()
+            return None
+        cur.execute("SELECT * FROM tasks WHERE goal_id=? AND status='pending' ORDER BY task_order ASC, id ASC LIMIT 1", (goal_id,))
+        task = cur.fetchone()
+        if not task:
+            conn.commit()
+            return None
         # Roadmap task descriptions retain their generated month/week label.
         week = 1
         marker = "Week "
@@ -794,9 +877,12 @@ def sync_planner_position(user_email, goal_id):
         WHERE user_email=?
         """, (week, task["task_order"] or 1, user_email))
         conn.commit()
+        return dict(task)
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
-    return task
 
 def skip_current_task(goal_id):
     """Move forward without awarding completion XP when the learner skips."""
@@ -812,13 +898,28 @@ def skip_current_task(goal_id):
         conn.close()
     return get_current_task(goal_id)
 
-def sync_learning_memory(user_email, goal, task, last_completed_task=None, user_message=""):
+def sync_learning_memory(user_email, goal, task, last_completed_task=None, user_message="", replace_last_completed=False):
     """Keep cross-chat learning state in the existing per-user memory record."""
     if not goal:
         return
     conn = get_db()
     cur = conn.cursor()
     try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT * FROM goals WHERE id=? AND user_email=?", (goal["id"], user_email))
+        current_goal = cur.fetchone()
+        if not current_goal or shared_state_goal_id(cur, user_email) != goal["id"]:
+            conn.rollback()
+            return
+        # Caller snapshots can be stale (notably on /ask). Derive progression
+        # from tasks after acquiring the write lock for every call path.
+        goal = current_goal
+        cur.execute("SELECT * FROM tasks WHERE goal_id=? AND status='pending' ORDER BY task_order ASC, id ASC LIMIT 1", (goal["id"],))
+        task = cur.fetchone()
+        if replace_last_completed:
+            cur.execute("SELECT title FROM tasks WHERE goal_id=? AND status='completed' ORDER BY COALESCE(completed_at, '') DESC, id DESC LIMIT 1", (goal["id"],))
+            latest_completed = cur.fetchone()
+            last_completed_task = latest_completed["title"] if latest_completed else None
         current_title = task["title"] if task else ""
         cur.execute("""
         INSERT INTO lesson_memory(
@@ -830,13 +931,14 @@ def sync_learning_memory(user_email, goal, task, last_completed_task=None, user_
             chapter=excluded.chapter,
             current_concept=excluded.current_concept,
             current_task_id=excluded.current_task_id,
-            last_completed_task=COALESCE(excluded.last_completed_task, lesson_memory.last_completed_task),
+            last_completed_task=CASE WHEN ? THEN excluded.last_completed_task
+                ELSE COALESCE(excluded.last_completed_task, lesson_memory.last_completed_task) END,
             last_study_date=excluded.last_study_date,
             updated_at=CURRENT_TIMESTAMP
         """, (
             user_email, goal["goal_name"], current_title, current_title,
             task["id"] if task else None, last_completed_task,
-            datetime.now().strftime("%Y-%m-%d")
+            datetime.now().strftime("%Y-%m-%d"), int(replace_last_completed)
         ))
         message = (user_message or "").lower()
         if current_title and any(word in message for word in ("confused", "don't understand", "dont understand", "difficult", "wrong")):
@@ -860,6 +962,9 @@ def sync_learning_memory(user_email, goal, task, last_completed_task=None, user_
             WHERE user_email=?
             """, (current_title, current_title, user_email))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 def get_task(task_id):
@@ -922,78 +1027,79 @@ def update_task(
         conn.close()
 from datetime import datetime
 
-def complete_task(task_id):
-
+def set_task_completion(task_id, user_email, completed):
+    """Persist an idempotent completion transition for an owned task."""
     conn = get_db()
     cur = conn.cursor()
-
     try:
-
-        # Task ki details lo
+        cur.execute("BEGIN IMMEDIATE")
         cur.execute("""
-        SELECT goal_id, xp_reward, status
-        FROM tasks
-        WHERE id = ?
+            SELECT t.*, g.user_email
+            FROM tasks t JOIN goals g ON g.id = t.goal_id
+            WHERE t.id = ?
         """, (task_id,))
-
         task = cur.fetchone()
-
         if not task:
-            return False
+            conn.rollback()
+            return {"ok": False, "status": 404, "message": "Task not found"}
+        if task["user_email"] != user_email:
+            conn.rollback()
+            return {"ok": False, "status": 403, "message": "Task does not belong to this account"}
 
-        if task["status"] == "completed":
-            return True
+        desired_status = "completed" if completed else "pending"
+        changed = task["status"] != desired_status
+        if changed:
+            cur.execute("""
+                UPDATE tasks SET status=?, completed_at=? WHERE id=?
+            """, (desired_status, datetime.now().strftime("%Y-%m-%d %H:%M:%S") if completed else None, task_id))
 
         goal_id = task["goal_id"]
-        xp_reward = task["xp_reward"]
-
-        # Task complete karo
+        cur.execute("SELECT COUNT(*) AS total FROM tasks WHERE goal_id=? AND status='completed'", (goal_id,))
+        completed_count = cur.fetchone()["total"]
+        cur.execute("SELECT COUNT(*) AS total FROM tasks WHERE goal_id=? AND status='pending'", (goal_id,))
+        pending_count = cur.fetchone()["total"]
+        cur.execute("SELECT COALESCE(SUM(minutes), 0) AS total FROM study_sessions WHERE goal_id=?", (goal_id,))
+        study_hours = round(cur.fetchone()["total"] / 60, 1)
+        # Preserve the established planner rule: 20 XP per completed task,
+        # plus 10 XP per whole study hour.
+        total_xp = completed_count * 20 + int(study_hours * 10)
+        level = total_xp // 100 + 1
+        cur.execute("UPDATE goals SET xp=?, level=? WHERE id=?", (total_xp, level, goal_id))
         cur.execute("""
-        UPDATE tasks
-        SET
-            status = 'completed',
-            completed_at = ?
-        WHERE id = ?
-        """, (
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            task_id
-        ))
-
-        # Goal XP update
-        cur.execute("""
-        UPDATE goals
-        SET xp = xp + ?
-        WHERE id = ?
-        """, (
-            xp_reward,
-            goal_id
-        ))
-
-        # Goal stats update
-        cur.execute("""
-        UPDATE goal_stats
-        SET
-            completed_tasks = completed_tasks + 1,
-            pending_tasks = pending_tasks - 1,
-            total_xp = total_xp + ?
-        WHERE goal_id = ?
-        """, (
-            xp_reward,
-            goal_id
-        ))
-
+            INSERT OR REPLACE INTO goal_stats(goal_id, completed_tasks, pending_tasks, study_hours, total_xp, current_level)
+            VALUES(?,?,?,?,?,?)
+        """, (goal_id, completed_count, pending_count, study_hours, total_xp, level))
+        cur.execute("SELECT * FROM tasks WHERE id=?", (task_id,))
+        updated_task = dict(cur.fetchone())
+        cur.execute("SELECT xp, level FROM goals WHERE id=?", (goal_id,))
+        goal_summary = dict(cur.fetchone())
         conn.commit()
-
-        return True
-
-    except Exception as e:
-
-        print(f"Complete Task Error: {e}")
-        return False
-
+        return {"ok": True, "changed": changed, "task": updated_task, "goal": goal_summary}
+    except Exception as error:
+        conn.rollback()
+        app.logger.error("Task completion transaction failed (category=%s)", type(error).__name__)
+        return {"ok": False, "status": 500, "message": "Task completion could not be saved"}
     finally:
-
         conn.close()
+
+
+def complete_task(task_id, user_email=None):
+    """Backward-compatible wrapper; new callers should use set_task_completion."""
+    if user_email is None:
+        task = get_task(task_id)
+        if not task:
+            return False
+        conn = get_db()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT user_email FROM goals WHERE id=?", (task["goal_id"],))
+            owner = cur.fetchone()
+        finally:
+            conn.close()
+        if not owner:
+            return False
+        user_email = owner["user_email"]
+    return set_task_completion(task_id, user_email, True)["ok"]
 def delete_task(task_id):
 
     conn = get_db()
@@ -1255,7 +1361,7 @@ def get_dashboard_stats(goal_id):
         return None
 def update_progress(goal_id):
 
-    conn = sqlite3.connect("eka_ai.db")
+    conn = sqlite3.connect(app.config.get("DATABASE_PATH", "eka_ai.db"))
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
@@ -1285,7 +1391,8 @@ def update_progress(goal_id):
 
     study_hours = round(study_minutes / 60, 1)
 
-    # XP Formula
+    # Preserve the established planner rule: 20 XP per completed task,
+    # plus 10 XP per whole study hour.
     total_xp = completed_tasks * 20 + int(study_hours * 10)
 
     # Level Formula
@@ -1578,25 +1685,27 @@ def save_ai_roadmap(goal_id, roadmap):
         return True
     except Exception as e:
         conn.rollback()
-        print("Save Roadmap Error:", e)
+        app.logger.error("Roadmap save failed (category=%s)", type(e).__name__)
         return False
     finally:
         conn.close()
 @app.route("/api/generate-roadmap", methods=["POST"])
 def api_generate_roadmap():
+    current_user, error = require_api_user()
+    if error:
+        return error
     data = request.json or {}
     goal_id = data.get("goal_id")
 
     if not goal_id:
         return jsonify({"success": False, "message": "goal_id is required"}), 400
 
-    goal = get_goal(goal_id)
-
-    if not goal:
+    goal, ownership_status = owned_goal_status(goal_id, current_user)
+    if ownership_status != 200:
         return jsonify({
             "success": False,
-            "message": "Goal not found"
-        }), 404
+            "message": "Goal not found" if ownership_status == 404 else "Goal does not belong to this account"
+        }), ownership_status
 
     # Return the saved roadmap on refresh/retry instead of asking the model again.
     if goal["roadmap"]:
@@ -1621,16 +1730,9 @@ def api_generate_roadmap():
             goal["weak_subjects"]
         )
     except Exception as e:
-        print("Roadmap Generation Error:", e)
+        app.logger.error("Roadmap generation failed (category=%s)", type(e).__name__)
         return jsonify({"success": False, "message": "Roadmap generation failed"}), 502
 
-    print("===== RAW GEMINI ROADMAP RESPONSE (attempt 1) =====")
-    print(ai_text)
-    print("===== END RAW GEMINI ROADMAP RESPONSE =====")
-    print(
-        "Roadmap route using parser: file=%s line=%s" %
-        (os.path.abspath(parse_ai_roadmap.__code__.co_filename), parse_ai_roadmap.__code__.co_firstlineno)
-    )
     roadmap = parse_ai_roadmap(ai_text)
 
     if roadmap is None:
@@ -1644,12 +1746,9 @@ def api_generate_roadmap():
                 strict_json=True
             )
         except Exception as e:
-            print("Roadmap Strict Retry Error:", e)
+            app.logger.error("Roadmap retry failed (category=%s)", type(e).__name__)
             return jsonify({"success": False, "message": "Roadmap generation failed"}), 502
 
-        print("===== RAW GEMINI ROADMAP RESPONSE (strict retry) =====")
-        print(retry_text)
-        print("===== END RAW GEMINI ROADMAP RESPONSE =====")
         roadmap = parse_ai_roadmap(retry_text)
 
     if roadmap is None:
@@ -1662,11 +1761,6 @@ def api_generate_roadmap():
         return jsonify({"success": False, "message": "Roadmap could not be saved"}), 500
 
     user_email = goal["user_email"]
-    save_study_planner(
-        user_email, goal["goal_name"], goal["target_date"], goal["daily_hours"],
-        (goal["subjects"] or "").split(","),
-        (goal["weak_subjects"] or "").split(","), roadmap
-    )
     today_task = sync_planner_position(user_email, goal_id)
 
     return jsonify({
@@ -1689,170 +1783,241 @@ oauth.register(
 
 init_db()
 
+def require_api_user():
+    user = session.get("user")
+    if not user or not user.get("email"):
+        return None, (jsonify({"success": False, "message": "Login required"}), 401)
+    return user["email"], None
+
+
+@app.route("/api/goals", methods=["GET"])
 @app.route("/api/goals/<user_email>", methods=["GET"])
-def api_get_goals(user_email):
+def api_get_goals(user_email=None):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    if user_email is not None and user_email != current_user:
+        return jsonify({"success": False, "message": "Goal list does not belong to this account"}), 403
+    goals = get_goals_for_user(current_user)
+    reconcile_user_goals(goals, current_user)
+    for goal in goals:
+        goal["secondary_effects_pending"] = not goal.get("secondary_effects_synced", True)
+    return jsonify({"success": True, "count": len(goals),
+                    "goals": goals,
+                    "active_goals": [goal for goal in goals if goal["status"] == "active"],
+                    "archived_goals": [goal for goal in goals if goal["status"] == "archived"]})
 
-    goals = get_all_goals(user_email)
 
-    return jsonify({
-        "success": True,
-        "count": len(goals),
-        "goals": goals
-    })
 @app.route("/api/goal/<int:goal_id>", methods=["GET"])
 def api_get_goal(goal_id):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    goal, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
+    item = dict(goal)
+    item["tasks"] = [dict(task) for task in get_tasks(goal_id)]
+    return jsonify({"success": True, "goal": item})
 
-    goal = get_goal(goal_id)
 
-    if not goal:
-        return jsonify({
-            "success": False,
-            "message": "Goal not found"
-        }), 404
-
-    return jsonify({
-        "success": True,
-        "goal": goal
-    })
 @app.route("/api/goals", methods=["POST"])
 def api_create_goal():
-
-    data = request.json
-    user_email = data.get("user_email") or session.get("user", {}).get("email")
-
-    if not user_email:
-        return jsonify({
-            "success": False,
-            "message": "Login required"
-        }), 401
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    if not data.get("goal_name"):
+        return jsonify({"success": False, "message": "goal_name is required"}), 400
     goal_id = create_goal(
-        user_email=user_email,
-        goal_name=data["goal_name"],
-        description=data.get("description", ""),
-        category=data.get("category", "Study"),
-        priority=data.get("priority", "Medium"),
-        target_date=data.get("target_date"),
-        daily_hours=data.get("daily_hours", 2),
-        roadmap=data.get("roadmap", ""),
-        subjects=data.get("subjects", ""),
-        weak_subjects=data.get("weak_subjects", "")
-    )
-
+        user_email=current_user, goal_name=data["goal_name"],
+        description=data.get("description", ""), category=data.get("category", "Study"),
+        priority=data.get("priority", "Medium"), target_date=data.get("target_date"),
+        daily_hours=data.get("daily_hours", 2), roadmap=data.get("roadmap", ""),
+        subjects=data.get("subjects", ""), weak_subjects=data.get("weak_subjects", ""))
     if goal_id:
-        return jsonify({
-            "success": True,
-            "goal_id": goal_id
-        })
+        return jsonify({"success": True, "goal_id": goal_id}), 201
+    return jsonify({"success": False, "message": "Goal creation failed"}), 500
 
-    return jsonify({
-        "success": False,
-        "message": "Goal creation failed"
-    }), 400
+
 @app.route("/api/goal/<int:goal_id>", methods=["PUT"])
 def api_update_goal(goal_id):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    existing, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
+    data = request.get_json(silent=True) or {}
+    success = update_goal(goal_id, data.get("goal_name", existing["goal_name"]),
+        data.get("description", existing["description"]), data.get("category", existing["category"]),
+        data.get("priority", existing["priority"]), data.get("target_date", existing["target_date"]),
+        data.get("daily_hours", existing["daily_hours"]), data.get("roadmap", existing["roadmap"]),
+        data.get("subjects", existing["subjects"]), data.get("weak_subjects", existing["weak_subjects"]))
+    if not success:
+        return jsonify({"success": False, "message": "Goal update failed"}), 500
+    return jsonify({"success": True, "goal": dict(get_goal(goal_id))})
 
-    data = request.json
-    existing_goal = get_goal(goal_id)
 
-    if not existing_goal:
-        return jsonify({"success": False, "message": "Goal not found"}), 404
+@app.route("/api/goal/<int:goal_id>/archive", methods=["POST"])
+def api_archive_goal(goal_id):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    goal, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
+    archived = bool((request.get_json(silent=True) or {}).get("archived", True))
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE goals SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_email=?", ("archived" if archived else "active", goal_id, current_user))
+        conn.commit()
+        return jsonify({"success": True, "archived": archived})
+    except Exception:
+        conn.rollback()
+        app.logger.exception("Goal archive update failed")
+        return jsonify({"success": False, "message": "Goal status could not be saved"}), 500
+    finally:
+        conn.close()
 
-    success = update_goal(
-        goal_id,
-        data.get("goal_name", existing_goal["goal_name"]),
-        data.get("description", ""),
-        data.get("category", "Study"),
-        data.get("priority", "Medium"),
-        data.get("target_date", existing_goal["target_date"]),
-        data.get("daily_hours", existing_goal["daily_hours"]),
-        data.get("roadmap", existing_goal["roadmap"]),
-        data.get("subjects", existing_goal["subjects"]),
-        data.get("weak_subjects", existing_goal["weak_subjects"])
-    )
 
-    return jsonify({
-        "success": success
-    })
 @app.route("/api/goal/<int:goal_id>", methods=["DELETE"])
 def api_delete_goal(goal_id):
+    # Preserve goal and task history: the legacy delete action now archives.
+    return api_archive_goal(goal_id)
 
-    success = delete_goal(goal_id)
 
-    return jsonify({
-        "success": success
-    })
 @app.route("/api/tasks/<int:goal_id>", methods=["GET"])
 def api_get_tasks(goal_id):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    goal, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
+    tasks = [dict(task) for task in get_tasks(goal_id)]
+    return jsonify({"success": True, "count": len(tasks), "tasks": tasks})
 
-    tasks = get_tasks(goal_id)
 
-    return jsonify({
-        "success": True,
-        "count": len(tasks),
-        "tasks": tasks
-    })
 @app.route("/api/tasks", methods=["POST"])
 def api_create_task():
-
-    data = request.json
-
-    task_id = create_task(
-        goal_id=data["goal_id"],
-        title=data["title"],
-        description=data.get("description", ""),
-        estimated_minutes=data.get("estimated_minutes", 30),
-        due_date=data.get("due_date")
-    )
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    goal_id = data.get("goal_id")
+    if not goal_id or not data.get("title"):
+        return jsonify({"success": False, "message": "goal_id and title are required"}), 400
+    _, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
+    task_id = create_task(goal_id, data["title"], data.get("description", ""), data.get("estimated_minutes", 30), data.get("due_date"))
     if task_id:
-        return jsonify({
-            "success": True,
-            "task_id": task_id
-        })
+        return jsonify({"success": True, "task_id": task_id}), 201
+    return jsonify({"success": False, "message": "Task creation failed"}), 500
 
-    return jsonify({
-        "success": False,
-        "message": "Task creation failed"
-    }), 400
+
 @app.route("/api/task/<int:task_id>", methods=["PUT"])
 def api_update_task(task_id):
-
-    data = request.json
-
-    success = update_task(
-        task_id,
-        data["title"],
-        data.get("description", ""),
-        data.get("estimated_minutes", 30),
-        data.get("due_date")
-    )
-
-    return jsonify({
-        "success": success
-    })
-@app.route("/api/task/<int:task_id>/complete", methods=["POST"])
-def api_complete_task(task_id):
-
+    current_user, error = require_api_user()
+    if error:
+        return error
     task = get_task(task_id)
     if not task:
         return jsonify({"success": False, "message": "Task not found"}), 404
+    _, status = owned_goal_status(task["goal_id"], current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Task does not belong to this account"}), status
+    data = request.get_json(silent=True) or {}
+    if not data.get("title"):
+        return jsonify({"success": False, "message": "title is required"}), 400
+    success = update_task(task_id, data["title"], data.get("description", ""), data.get("estimated_minutes", 30), data.get("due_date"))
+    return (jsonify({"success": True, "task": dict(get_task(task_id))}) if success else
+            (jsonify({"success": False, "message": "Task update failed"}), 500))
 
-    success = complete_task(task_id)
-    if success:
-        update_progress(task["goal_id"])
-        goal = get_goal(task["goal_id"])
-        if goal:
-            next_task = sync_planner_position(goal["user_email"], task["goal_id"])
-            sync_learning_memory(goal["user_email"], goal, next_task, task["title"])
-    return jsonify({
-        "success": success,
-        "today_task": get_current_task(task["goal_id"]) if success else None
-    })
+
+def reconcile_task_completion_effects(task_id, user_email):
+    """Retryable, idempotent planner/memory reconciliation after task commit."""
+    task = get_task(task_id)
+    if not task:
+        return False
+    goal = get_goal(task["goal_id"])
+    if not goal or goal["user_email"] != user_email:
+        return False
+    try:
+        next_task = sync_planner_position(user_email, goal["id"])
+        sync_learning_memory(user_email, goal, next_task,
+                             replace_last_completed=True)
+        return True
+    except Exception as error:
+        # Log only the error class; task titles and student content stay private.
+        app.logger.warning("Task follow-up reconciliation failed (category=%s)", type(error).__name__)
+        return False
+
+
+def reconcile_user_goals(goals, user_email):
+    """Retry only the deterministic goal represented by shared user state."""
+    conn = get_db()
+    try:
+        canonical_id = shared_state_goal_id(conn.cursor(), user_email)
+    finally:
+        conn.close()
+    for goal in goals:
+        goal["secondary_effects_synced"] = True
+        if goal["id"] == canonical_id and goal.get("tasks"):
+            goal["secondary_effects_synced"] = reconcile_task_completion_effects(goal["tasks"][0]["id"], user_email)
+
+
+def task_completion_response(task_id, completed):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    result = set_task_completion(task_id, current_user, completed)
+    if not result["ok"]:
+        return jsonify({"success": False, "message": result["message"]}), result["status"]
+    # The transaction above is authoritative. Reconcile secondary state on
+    # every request, including idempotent retries, so transient failures heal.
+    secondary_synced = reconcile_task_completion_effects(task_id, current_user)
+    return jsonify({"success": True, "changed": result["changed"],
+                    "task": result["task"], "goal": result["goal"],
+                    "secondary_effects": {"synced": secondary_synced}})
+
+
+@app.route("/api/task/<int:task_id>/complete", methods=["POST"])
+def api_complete_task(task_id):
+    return task_completion_response(task_id, True)
+
+
+@app.route("/api/task/<int:task_id>/uncomplete", methods=["POST"])
+def api_uncomplete_task(task_id):
+    return task_completion_response(task_id, False)
+
+
+@app.route("/api/task/<int:task_id>/reconcile", methods=["POST"])
+def api_reconcile_task_effects(task_id):
+    current_user, error = require_api_user()
+    if error:
+        return error
+    task = get_task(task_id)
+    if not task:
+        return jsonify({"success": False, "message": "Task not found"}), 404
+    _, status = owned_goal_status(task["goal_id"], current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Task does not belong to this account"}), status
+    synced = reconcile_task_completion_effects(task_id, current_user)
+    if not synced:
+        return jsonify({"success": False, "synced": False, "message": "Task follow-up sync is still pending"}), 503
+    return jsonify({"success": True, "synced": True})
 @app.route("/api/study-session", methods=["POST"])
 def api_save_study_session():
-
-    data = request.json
+    current_user, error = require_api_user()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    goal, status = owned_goal_status(data.get("goal_id"), current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
 
     success = save_study_session(
         goal_id=data["goal_id"],
@@ -1871,7 +2036,12 @@ def api_save_study_session():
     }), 400
 @app.route("/api/study/today/<int:goal_id>", methods=["GET"])
 def api_today_study(goal_id):
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    _, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
     minutes = get_today_study_time(goal_id)
     task = get_current_task(goal_id)
 
@@ -1882,7 +2052,12 @@ def api_today_study(goal_id):
     })
 @app.route("/api/study/history/<int:goal_id>", methods=["GET"])
 def api_study_history(goal_id):
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    _, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
     history = get_study_history(goal_id)
 
     return jsonify({
@@ -1891,7 +2066,12 @@ def api_study_history(goal_id):
     })
 @app.route("/api/study/weekly/<int:goal_id>", methods=["GET"])
 def api_weekly_study(goal_id):
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    _, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
     weekly_data = get_weekly_study_data(goal_id)
 
     return jsonify({
@@ -1900,7 +2080,12 @@ def api_weekly_study(goal_id):
     })
 @app.route("/api/dashboard/<int:goal_id>", methods=["GET"])
 def api_dashboard(goal_id):
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    _, status = owned_goal_status(goal_id, current_user)
+    if status != 200:
+        return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
     dashboard = get_dashboard_stats(goal_id)
 
     if dashboard is None:
@@ -2031,9 +2216,9 @@ def chat(chat_id):
     cur.execute("""
         SELECT role, message
         FROM messages
-        WHERE chat_id=?
+        WHERE chat_id=? AND EXISTS (SELECT 1 FROM chats c WHERE c.id=messages.chat_id AND c.user_email=?)
         ORDER BY id
-    """, (chat_id,))
+    """, (chat_id, session["user"]["email"]))
     messages = cur.fetchall()
 
     cur.execute("""
@@ -2057,12 +2242,15 @@ ORDER BY created_at DESC
 
 @app.route("/rename_chat", methods=["POST"])
 def rename_chat():
-    if "user" not in session:
-        return jsonify({"success": False})
+    current_user, auth_error = require_api_user()
+    if auth_error:
+        return auth_error
 
-    data = request.json
-    chat_id = data["chat_id"]
-    new_title = data["title"]
+    data = request.get_json(silent=True) or {}
+    chat_id = data.get("chat_id")
+    new_title = data.get("title")
+    if not chat_id or not isinstance(new_title, str):
+        return jsonify({"success": False, "message": "chat_id and title are required"}), 400
 
     conn = get_db()
     cur = conn.cursor()
@@ -2075,22 +2263,31 @@ def rename_chat():
         chat_id,
         session["user"]["email"]
     ))
+    changed = cur.rowcount
     conn.commit()
     conn.close()
 
-    return jsonify({"success": True})
+    return (jsonify({"success": True}) if changed else
+            (jsonify({"success": False, "message": "Chat not found"}), 404))
 
 
 @app.route("/delete_chat", methods=["POST"])
 def delete_chat():
-    if "user" not in session:
-        return jsonify({"success": False})
+    current_user, auth_error = require_api_user()
+    if auth_error:
+        return auth_error
 
-    data = request.json
-    chat_id = data["chat_id"]
+    data = request.get_json(silent=True) or {}
+    chat_id = data.get("chat_id")
+    if not chat_id:
+        return jsonify({"success": False, "message": "chat_id is required"}), 400
 
     conn = get_db()
     cur = conn.cursor()
+    cur.execute("SELECT id FROM chats WHERE id=? AND user_email=?", (chat_id, current_user))
+    if not cur.fetchone():
+        conn.close()
+        return jsonify({"success": False, "message": "Chat not found"}), 404
     cur.execute("""
     DELETE FROM messages
     WHERE chat_id=?
@@ -2100,7 +2297,7 @@ def delete_chat():
     WHERE id=? AND user_email=?
     """, (
         chat_id,
-        session["user"]["email"]
+        current_user
     ))
     conn.commit()
     conn.close()
@@ -2682,8 +2879,8 @@ Only use the planner information provided in the Active Study Planner section.
         cur.execute("""
 SELECT summary
 FROM chats
-WHERE id=?
-""", (chat_id,))
+WHERE id=? AND user_email=?
+""", (chat_id, user_id))
 
         row = cur.fetchone()
         summary = ""
@@ -2694,10 +2891,10 @@ WHERE id=?
         cur.execute("""
 SELECT role, message
 FROM messages
-WHERE chat_id=?
+WHERE chat_id=? AND EXISTS (SELECT 1 FROM chats c WHERE c.id=messages.chat_id AND c.user_email=?)
 ORDER BY id DESC
 LIMIT 30
-""", (chat_id,))
+""", (chat_id, user_id))
 
         rows = cur.fetchall()
         conn.close()
@@ -2740,12 +2937,40 @@ Language: {chat_history[user_id]["language"]}
 
 @app.route("/ask", methods=["POST"])
 def ask():
-    print("========== ASK ==========")
-    print(request.json)
-    data = request.json
+    user_id, auth_error = require_api_user()
+    if auth_error:
+        return auth_error
+    data = request.get_json(silent=True) or {}
     prompt = data.get("prompt")
     chat_id = data.get("chat_id")
-    user_id = session["user"]["email"]
+    if not isinstance(chat_id, int) or not isinstance(prompt, str) or not prompt.strip():
+        return jsonify({"success": False, "message": "A valid chat_id and prompt are required"}), 400
+
+    if user_id not in user_limits:
+        user_limits[user_id] = 0
+    if user_limits[user_id] >= MAX_DAILY_MESSAGES:
+        return jsonify({"success": False, "response": "Free limit reached. Upgrade to continue."}), 429
+
+    # Check ownership and append the user message in one transaction. No AI
+    # context or persistent write is reached for another user's chat ID.
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT id FROM chats WHERE id=? AND user_email=?", (chat_id, user_id))
+        if not cur.fetchone():
+            cur.execute("SELECT id FROM chats WHERE id=?", (chat_id,))
+            status = 403 if cur.fetchone() else 404
+            conn.rollback()
+            return jsonify({"success": False, "message": "Chat does not belong to this account" if status == 403 else "Chat not found"}), status
+        cur.execute("INSERT INTO messages(chat_id, role, message) VALUES(?, 'user', ?)", (chat_id, prompt))
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        app.logger.error("Chat message write failed (category=%s)", type(error).__name__)
+        return jsonify({"success": False, "message": "Chat message could not be saved"}), 500
+    finally:
+        conn.close()
 
     if user_id not in chat_history:
         chat_history[user_id] = {
@@ -2759,27 +2984,6 @@ def ask():
         }
 
     chat_history[user_id]["chat_id"] = chat_id
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-INSERT INTO messages(chat_id, role, message)
-VALUES(?, ?, ?)
-""", (
-        chat_id,
-        "user",
-        prompt
-    ))
-    conn.commit()
-    conn.close()
-
-    if user_id not in user_limits:
-        user_limits[user_id] = 0
-
-    if user_limits[user_id] >= MAX_DAILY_MESSAGES:
-        return jsonify({
-            "response": "Free limit reached. Upgrade to continue."
-        })
-
     user_limits[user_id] += 1
 
     result = ask_ai(prompt, chat_id, user_id)
@@ -2812,8 +3016,8 @@ VALUES(?, ?, ?)
     cur.execute("""
 SELECT title
 FROM chats
-WHERE id=?
-""", (chat_id,))
+WHERE id=? AND user_email=?
+""", (chat_id, user_id))
 
     row = cur.fetchone()
     if row and row["title"] == "New Chat":
@@ -2824,18 +3028,21 @@ WHERE id=?
     cur.execute("""
     UPDATE chats
     SET title=?
-    WHERE id=?
+    WHERE id=? AND user_email=?
     """, (
         title,
-        chat_id
+        chat_id,
+        user_id
     ))
     cur.execute("""
 INSERT INTO messages(chat_id, role, message)
-VALUES(?, ?, ?)
+SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM chats WHERE id=? AND user_email=?)
 """, (
         chat_id,
         "assistant",
-        result
+        result,
+        chat_id,
+        user_id
     ))
 
     conn.commit()
@@ -2847,8 +3054,7 @@ VALUES(?, ?, ?)
 
 @app.route("/change_personality", methods=["POST"])
 def change_personality():
-    print("========== CHANGE PERSONALITY ==========")
-    print(request.json)
+    app.logger.info("Mentor preference update received")
     if "user" not in session:
         return jsonify({"success": False})
     data = request.json
@@ -2881,14 +3087,12 @@ mentor_personality = excluded.mentor_personality
     return jsonify({"success": True})
 @app.route("/save_study_planner", methods=["POST"])
 def save_study_planner_route():
-
-    if "user" not in session:
-        return jsonify({"success": False})
-
-    data = request.json
-
-    save_study_planner(
-        session["user"]["email"],
+    current_user, error = require_api_user()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    success = save_study_planner(
+        current_user,
         data.get("goal"),
         data.get("target_date"),
         data.get("daily_hours"),
@@ -2897,64 +3101,31 @@ def save_study_planner_route():
         data.get("roadmap")
     )
 
-    return jsonify({"success": True})
+    if not success:
+        return jsonify({"success": False, "message": "Planner save failed"}), 500
+    return jsonify({"success": True, "message": "Legacy planner data saved"})
 @app.route("/load_study_planner", methods=["GET"])
 def load_study_planner_route():
-
-    if "user" not in session:
-        return jsonify({
-            "success": False
-        })
-
-    user_email = session["user"]["email"]
-    goal = get_active_goal(user_email)
-
-    # A generated goal is the planner source of truth.  The older planner row is
-    # retained only as a fallback for accounts that have not generated a roadmap.
-    if goal:
-        try:
-            roadmap = json.loads(goal["roadmap"])
-        except (TypeError, json.JSONDecodeError):
-            roadmap = None
-        dashboard = get_dashboard_stats(goal["id"])
-        return jsonify({
-            "success": True,
-            "planner": {
-                "goal_id": goal["id"],
-                "goal": goal["goal_name"],
-                "targetDate": goal["target_date"],
-                "dailyTime": goal["daily_hours"],
-                "subjects": (goal["subjects"] or "").split(",") if goal["subjects"] else [],
-                "weakSubjects": (goal["weak_subjects"] or "").split(",") if goal["weak_subjects"] else [],
-                "roadmap": roadmap,
-                "tasks": [dict(task) for task in get_tasks(goal["id"])],
-                "today_task": dict(get_current_task(goal["id"])) if get_current_task(goal["id"]) else None,
-                "completed_tasks": dashboard["completed_tasks"] if dashboard else 0,
-                "pending_tasks": dashboard["pending_tasks"] if dashboard else 0,
-                "xp": goal["xp"],
-                "level": goal["level"],
-                "streak": goal["streak"],
-                "weekly_data": [dict(item) for item in dashboard["weekly_completed_tasks"]] if dashboard else []
-            }
-        })
-
-    planner = load_study_planner(user_email)
-
-    if not planner:
-        return jsonify({
-            "success": False
-        })
-
+    current_user, error = require_api_user()
+    if error:
+        return error
+    goals = get_goals_for_user(current_user)
+    reconcile_user_goals(goals, current_user)
+    for goal in goals:
+        goal["secondary_effects_pending"] = not goal.get("secondary_effects_synced", True)
+    planner = load_study_planner(current_user)  # Read-only compatibility for legacy planner rows.
     return jsonify({
         "success": True,
-        "planner": {
-            "goal": planner["goal"],
-            "targetDate": planner["target_date"],
-            "dailyTime": planner["daily_hours"],
-            "subjects": planner["subjects"],
-            "weakSubjects": planner["weak_subjects"],
-            "roadmap": planner["roadmap"]
-        }
+        "goals": goals,
+        "active_goals": [goal for goal in goals if goal["status"] == "active"],
+        "archived_goals": [goal for goal in goals if goal["status"] == "archived"],
+        "legacy_planner": dict(planner) if planner else None,
+        # Keep the old single-planner key for callers that have not migrated yet.
+        "planner": ({
+            "goal": planner["goal"], "targetDate": planner["target_date"],
+            "dailyTime": planner["daily_hours"], "subjects": planner["subjects"],
+            "weakSubjects": planner["weak_subjects"], "roadmap": planner["roadmap"]
+        } if planner else None)
     })
 @app.route("/question_mode", methods=["POST"])
 def question_mode():
