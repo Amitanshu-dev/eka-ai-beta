@@ -1,18 +1,24 @@
 import os
 import json
 import re
+import math
 import sqlite3
+import urllib.parse
 from datetime import timedelta, datetime
 
 from authlib.integrations.flask_client import OAuth
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for,send_from_directory
 from google import genai
+from jinja2 import ChoiceLoader, FileSystemLoader
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=None, template_folder="templates")
+app.jinja_loader = ChoiceLoader([FileSystemLoader(os.path.join(os.path.dirname(__file__), "templates")), FileSystemLoader(os.path.dirname(__file__))])
 load_dotenv()
 app.secret_key = os.getenv("SECRET_KEY")
+app.config["DATABASE_URL"] = os.getenv("DATABASE_URL")
 app.config["DATABASE_PATH"] = os.getenv("DATABASE_PATH", "eka_ai.db")
+app.config["IS_PRODUCTION"] = bool(os.getenv("RENDER") or os.getenv("APP_ENV", "").lower() == "production")
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 app.config["SESSION_COOKIE_SECURE"] = True
 app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -22,13 +28,17 @@ api_key = os.getenv("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key)
 @app.route("/robots.txt")
 def robots():
-    return send_from_directory("static", "robots.txt")
+    return send_from_directory(app.root_path, "robots.txt")
 @app.route("/sitemap.xml")
 def sitemap():
-    return send_from_directory("static", "sitemap.xml")
+    return send_from_directory(app.root_path, "sitemap.xml")
 @app.route("/googlec11108631eacbc28.html")
 def google_verify():
-    return send_from_directory("static", "googlec11108631eacbc28.html")
+    return send_from_directory(app.root_path, "googlec11108631eacbc28.html")
+
+@app.route("/static/logo.png")
+def app_logo():
+    return send_from_directory(app.root_path, "logo.png")
 def generate_ai_response(prompt, json_mode=False):
 
     models = [
@@ -37,8 +47,6 @@ def generate_ai_response(prompt, json_mode=False):
         "gemini-3.1-flash-lite",
         "gemini-3.5-flash",
     ]
-
-    last_error = None
 
     for model in models:
         try:
@@ -59,13 +67,116 @@ def generate_ai_response(prompt, json_mode=False):
 
         except Exception as e:
             app.logger.warning("AI model call failed (model=%s, category=%s)", model, type(e).__name__)
-            last_error = e
+    # Provider exceptions can contain request URLs or other sensitive details.
+    # Keep diagnostics in the category-only warnings above and expose no raw
+    # provider message to callers.
+    raise RuntimeError("AI provider unavailable") from None
 
-    raise Exception(f"Sorry For inconvenience we are experiencing technical difficulties: {last_error}")
+class DatabaseRow(dict):
+    """Small mapping row compatible with sqlite3.Row's name and index access."""
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+class PostgresCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self._lastrowid = None
+        self._returning_id = False
+
+    @property
+    def lastrowid(self):
+        if self._returning_id and self._lastrowid is None:
+            row = self.fetchone()
+            self._lastrowid = row["id"] if row else None
+        return self._lastrowid
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    def execute(self, sql, params=()):
+        sql = sql.strip()
+        sql = re.sub(r"^BEGIN IMMEDIATE$", "BEGIN", sql, flags=re.IGNORECASE)
+        replace_match = re.match(r"INSERT OR REPLACE INTO\s+(\w+)\s*\((.*?)\)\s*(VALUES\s*\(.*\))\s*;?$", sql, re.IGNORECASE | re.DOTALL)
+        if replace_match:
+            table, columns_text, values_sql = replace_match.groups()
+            columns = [column.strip() for column in columns_text.split(",")]
+            key = "goal_id" if table.lower() == "goal_stats" else "id"
+            updates = ", ".join(f"{column}=EXCLUDED.{column}" for column in columns if column != key)
+            sql = f"INSERT INTO {table} ({columns_text}) {values_sql} ON CONFLICT({key}) DO UPDATE SET {updates}"
+        else:
+            sql = re.sub(r"^INSERT OR IGNORE INTO", "INSERT INTO", sql, flags=re.IGNORECASE)
+            if re.match(r"^INSERT INTO", sql, re.IGNORECASE) and "ON CONFLICT" not in sql.upper():
+                sql = sql.rstrip(";") + " ON CONFLICT DO NOTHING"
+
+        self._returning_id = False
+        if re.match(r"^INSERT INTO\s+(users|chats|messages|goals|tasks|study_sessions|notes)\b", sql, re.IGNORECASE) and "RETURNING" not in sql.upper():
+            sql = sql.rstrip(";") + " RETURNING id"
+            self._returning_id = True
+        sql = re.sub(r"instr\((\w+),\s*\?\)", r"POSITION(? IN \1)", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"\?", "%s", sql)
+        self._cursor.execute(sql, params or ())
+        self._lastrowid = None
+        return self
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        return DatabaseRow(row) if row is not None else None
+
+    def fetchall(self):
+        return [DatabaseRow(row) for row in self._cursor.fetchall()]
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def cursor(self):
+        return PostgresCursor(self._connection.cursor())
+
+    def execute(self, sql, params=()):
+        return self.cursor().execute(sql, params)
+
+    def commit(self):
+        return self._connection.commit()
+
+    def rollback(self):
+        return self._connection.rollback()
+
+    def close(self):
+        return self._connection.close()
+
+
+def database_backend():
+    if app.config.get("DATABASE_URL"):
+        return "postgresql"
+    if app.config.get("IS_PRODUCTION"):
+        raise RuntimeError("DATABASE_URL must be configured for production; SQLite fallback is disabled.")
+    return "sqlite"
+
 
 def get_db():
-    conn = sqlite3.connect(app.config.get("DATABASE_PATH", "eka_ai.db"))
+    if database_backend() == "postgresql":
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as error:
+            raise RuntimeError("PostgreSQL is configured but psycopg is not installed.") from error
+        database_url = app.config["DATABASE_URL"]
+        if database_url.startswith("postgres://"):
+            database_url = "postgresql://" + database_url[len("postgres://"):]
+        return PostgresConnection(psycopg.connect(database_url, row_factory=dict_row))
+    conn = sqlite3.connect(app.config.get("DATABASE_PATH", "eka_ai.db"), timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
 def load_memory(user_email):
     conn=get_db()
@@ -120,6 +231,20 @@ def save_memory(user_email, subject, chapter, concept, language,difficulty="Begi
 
     conn.commit()
     conn.close()
+
+
+def parse_daily_time(value, saved_label=None):
+    label = str(saved_label if saved_label not in (None, "") else (value if value is not None else "2 hours")).strip()
+    if isinstance(value, (int, float)):
+        hours = max(0.25, min(24.0, float(value)))
+    else:
+        match = re.search(r"(\d+(?:\.\d+)?)", label)
+        amount = float(match.group(1)) if match else 2.0
+        hours = amount / 60.0 if "min" in label.lower() else amount
+        hours = max(0.25, min(24.0, hours))
+    return round(hours, 2), label
+
+
 def save_study_planner(
     user_email,
     goal,
@@ -127,8 +252,10 @@ def save_study_planner(
     daily_hours,
     subjects,
     weak_subjects,
-    roadmap
+    roadmap,
+    daily_time_label=None
 ):
+    daily_hours, daily_time_label = parse_daily_time(daily_hours, daily_time_label)
     conn = get_db()
     cur = conn.cursor()
 
@@ -141,12 +268,13 @@ def save_study_planner(
         subjects,
         weak_subjects,
         roadmap,
+        daily_time_label,
         current_week,
         current_day,
         study_streak,
         planner_status
     )
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(user_email) DO UPDATE SET
         goal=excluded.goal,
         target_date=excluded.target_date,
@@ -154,6 +282,7 @@ def save_study_planner(
         subjects=excluded.subjects,
         weak_subjects=excluded.weak_subjects,
         roadmap=excluded.roadmap,
+        daily_time_label=excluded.daily_time_label,
         planner_status='active'
     """, (
         user_email,
@@ -163,6 +292,7 @@ def save_study_planner(
         ",".join(subjects) if subjects else "",
         ",".join(weak_subjects) if weak_subjects else "",
         json.dumps(roadmap) if isinstance(roadmap, dict) else (roadmap or ""),
+        daily_time_label,
         1,
         1,
         0,
@@ -275,210 +405,125 @@ def planner_summary(planner):
     }
 
 def init_db():
+    """Apply additive, versioned schema migrations to the configured database."""
+    backend = database_backend()
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS users(
-         id INTEGER PRIMARY KEY AUTOINCREMENT,
-         email TEXT UNIQUE,
-         name TEXT,
-         picture TEXT
-         )
-    """)
-    cur.execute("""
-CREATE TABLE IF NOT EXISTS chats(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_email TEXT,
-    title TEXT,
-    summary TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-    cur.execute("""
-CREATE TABLE IF NOT EXISTS messages(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER,
-    role TEXT,
-    message TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS lesson_memory(
-    user_email TEXT PRIMARY KEY,
-    subject TEXT,
-    chapter TEXT,
-    current_concept TEXT,
-    language TEXT,
-    difficulty TEXT DEFAULT 'beginner',
-    mentor_personality TEXT DEFAULT 'Kai Sensei',
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    cur.execute("""
-CREATE TABLE IF NOT EXISTS study_planner(
-    user_email TEXT PRIMARY KEY,
-
-    goal TEXT,
-
-    target_date TEXT,
-
-    daily_hours INTEGER,
-
-    subjects TEXT,
-
-    weak_subjects TEXT,
-
-    roadmap TEXT,
-
-    current_week INTEGER DEFAULT 1,
-
-    current_day INTEGER DEFAULT 1,
-
-    study_streak INTEGER DEFAULT 0,
-
-    planner_status TEXT DEFAULT 'setup'
-)
-""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS goals(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-    user_email TEXT NOT NULL,
-
-    goal_name TEXT NOT NULL,
-
-    description TEXT DEFAULT '',
-
-    category TEXT DEFAULT 'Study',
-
-    priority TEXT DEFAULT 'Medium',
-
-    target_date TEXT,
-
-    daily_hours INTEGER DEFAULT 2,
-
-    roadmap TEXT,
-
-    subjects TEXT,
-
-    weak_subjects TEXT,
-
-    xp INTEGER DEFAULT 0,
-
-    level INTEGER DEFAULT 1,
-
-    streak INTEGER DEFAULT 0,
-
-    status TEXT DEFAULT 'active',
-
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS tasks(
-
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-    goal_id INTEGER,
-
-    title TEXT,
-
-    description TEXT,
-
-    estimated_minutes INTEGER DEFAULT 30,
-    
-    priority TEXT DEFAULT 'Medium',
-
-    xp_reward INTEGER DEFAULT 10,
-
-    status TEXT DEFAULT 'pending',
-
-    due_date TEXT,
-    
-    completed_at TIMESTAMP,
-
-    task_order INTEGER DEFAULT 0,
-
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-    # Supports the dashboard's per-goal task lookup and stable roadmap ordering.
-    cur.execute("""
-    CREATE INDEX IF NOT EXISTS idx_tasks_goal_order
-    ON tasks(goal_id, task_order, due_date, id)
-    """)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS study_sessions(
-
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-    goal_id INTEGER,
-
-    study_date TEXT,
-
-    minutes INTEGER,
-
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS notes(
-
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-    goal_id INTEGER,
-
-    title TEXT,
-
-    content TEXT,
-
-    note_type TEXT DEFAULT 'full',
-
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS goal_stats(
-
-    goal_id INTEGER PRIMARY KEY,
-
-    completed_tasks INTEGER DEFAULT 0,
-
-    pending_tasks INTEGER DEFAULT 0,
-
-    study_hours INTEGER DEFAULT 0,
-
-    total_xp INTEGER DEFAULT 0,
-
-    current_level INTEGER DEFAULT 1,
-
-    streak INTEGER DEFAULT 0
-)
-""")
     try:
-     cur.execute("""
-    ALTER TABLE lesson_memory
-    ADD COLUMN mentor_personality TEXT DEFAULT 'Kai Sensei'
-    """)
-    except:
-     pass
-    for column, definition in [
-        ("current_task_id", "INTEGER"),
-        ("last_completed_task", "TEXT"),
-        ("weak_topics", "TEXT DEFAULT ''"),
-        ("strong_topics", "TEXT DEFAULT ''"),
-        ("revision_history", "TEXT DEFAULT ''"),
-        ("last_study_date", "TEXT")
-    ]:
-        try:
-            cur.execute("ALTER TABLE lesson_memory ADD COLUMN %s %s" % (column, definition))
-        except sqlite3.OperationalError:
-            pass
-    conn.commit()
-    conn.close()
+        migration_id = "INTEGER PRIMARY KEY" if backend == "sqlite" else "INTEGER PRIMARY KEY"
+        cur.execute(f"CREATE TABLE IF NOT EXISTS schema_migrations (version {migration_id}, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        cur.execute("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations")
+        version_row = cur.fetchone()
+        version = int(version_row["version"] or 0)
+
+        if version < 1:
+            if backend == "sqlite":
+                tables = [
+                    "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,email TEXT UNIQUE,name TEXT,picture TEXT)",
+                    "CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY AUTOINCREMENT,user_email TEXT,title TEXT,summary TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,role TEXT,message TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS lesson_memory(user_email TEXT PRIMARY KEY,subject TEXT,chapter TEXT,current_concept TEXT,language TEXT,difficulty TEXT DEFAULT 'beginner',mentor_personality TEXT DEFAULT 'Kai Sensei',current_task_id INTEGER,last_completed_task TEXT,weak_topics TEXT DEFAULT '',strong_topics TEXT DEFAULT '',revision_history TEXT DEFAULT '',last_study_date TEXT,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS study_planner(user_email TEXT PRIMARY KEY,goal TEXT,target_date TEXT,daily_hours REAL,daily_time_label TEXT,subjects TEXT,weak_subjects TEXT,roadmap TEXT,current_week INTEGER DEFAULT 1,current_day INTEGER DEFAULT 1,study_streak INTEGER DEFAULT 0,planner_status TEXT DEFAULT 'setup')",
+                    "CREATE TABLE IF NOT EXISTS goals(id INTEGER PRIMARY KEY AUTOINCREMENT,user_email TEXT NOT NULL,goal_name TEXT NOT NULL,description TEXT DEFAULT '',category TEXT DEFAULT 'Study',priority TEXT DEFAULT 'Medium',target_date TEXT,daily_hours REAL DEFAULT 2,daily_time_label TEXT,roadmap_intensity TEXT DEFAULT 'Balanced',roadmap TEXT,subjects TEXT,weak_subjects TEXT,xp INTEGER DEFAULT 0,level INTEGER DEFAULT 1,streak INTEGER DEFAULT 0,status TEXT DEFAULT 'active',created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,goal_id INTEGER,title TEXT,description TEXT,estimated_minutes INTEGER DEFAULT 30,priority TEXT DEFAULT 'Medium',xp_reward INTEGER DEFAULT 10,status TEXT DEFAULT 'pending',due_date TEXT,completed_at TIMESTAMP,task_order INTEGER DEFAULT 0,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS study_sessions(id INTEGER PRIMARY KEY AUTOINCREMENT,goal_id INTEGER,study_date TEXT,minutes INTEGER,session_key TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT,goal_id INTEGER,title TEXT,content TEXT,note_type TEXT DEFAULT 'full',created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS goal_stats(goal_id INTEGER PRIMARY KEY,completed_tasks INTEGER DEFAULT 0,pending_tasks INTEGER DEFAULT 0,study_hours INTEGER DEFAULT 0,total_xp INTEGER DEFAULT 0,current_level INTEGER DEFAULT 1,streak INTEGER DEFAULT 0)"
+                ]
+            else:
+                tables = [
+                    "CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,email TEXT UNIQUE,name TEXT,picture TEXT)",
+                    "CREATE TABLE IF NOT EXISTS chats(id BIGSERIAL PRIMARY KEY,user_email TEXT,title TEXT,summary TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS messages(id BIGSERIAL PRIMARY KEY,chat_id BIGINT,role TEXT,message TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS lesson_memory(user_email TEXT PRIMARY KEY,subject TEXT,chapter TEXT,current_concept TEXT,language TEXT,difficulty TEXT DEFAULT 'beginner',mentor_personality TEXT DEFAULT 'Kai Sensei',current_task_id BIGINT,last_completed_task TEXT,weak_topics TEXT DEFAULT '',strong_topics TEXT DEFAULT '',revision_history TEXT DEFAULT '',last_study_date TEXT,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS study_planner(user_email TEXT PRIMARY KEY,goal TEXT,target_date TEXT,daily_hours NUMERIC(4,2),daily_time_label TEXT,subjects TEXT,weak_subjects TEXT,roadmap TEXT,current_week INTEGER DEFAULT 1,current_day INTEGER DEFAULT 1,study_streak INTEGER DEFAULT 0,planner_status TEXT DEFAULT 'setup')",
+                    "CREATE TABLE IF NOT EXISTS goals(id BIGSERIAL PRIMARY KEY,user_email TEXT NOT NULL,goal_name TEXT NOT NULL,description TEXT DEFAULT '',category TEXT DEFAULT 'Study',priority TEXT DEFAULT 'Medium',target_date TEXT,daily_hours NUMERIC(4,2) DEFAULT 2,daily_time_label TEXT,roadmap_intensity TEXT DEFAULT 'Balanced',roadmap TEXT,subjects TEXT,weak_subjects TEXT,xp INTEGER DEFAULT 0,level INTEGER DEFAULT 1,streak INTEGER DEFAULT 0,status TEXT DEFAULT 'active',created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS tasks(id BIGSERIAL PRIMARY KEY,goal_id BIGINT,title TEXT,description TEXT,estimated_minutes INTEGER DEFAULT 30,priority TEXT DEFAULT 'Medium',xp_reward INTEGER DEFAULT 10,status TEXT DEFAULT 'pending',due_date TEXT,completed_at TIMESTAMP,task_order INTEGER DEFAULT 0,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS study_sessions(id BIGSERIAL PRIMARY KEY,goal_id BIGINT,study_date TEXT,minutes INTEGER,session_key TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS notes(id BIGSERIAL PRIMARY KEY,goal_id BIGINT,title TEXT,content TEXT,note_type TEXT DEFAULT 'full',created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE TABLE IF NOT EXISTS goal_stats(goal_id BIGINT PRIMARY KEY,completed_tasks INTEGER DEFAULT 0,pending_tasks INTEGER DEFAULT 0,study_hours INTEGER DEFAULT 0,total_xp INTEGER DEFAULT 0,current_level INTEGER DEFAULT 1,streak INTEGER DEFAULT 0)"
+                ]
+            for statement in tables:
+                cur.execute(statement)
+
+            # Additive compatibility for older SQLite databases and earlier schemas.
+            lesson_columns = {
+                "mentor_personality": "TEXT DEFAULT 'Kai Sensei'",
+                "current_task_id": "INTEGER",
+                "last_completed_task": "TEXT",
+                "weak_topics": "TEXT DEFAULT ''",
+                "strong_topics": "TEXT DEFAULT ''",
+                "revision_history": "TEXT DEFAULT ''",
+                "last_study_date": "TEXT"
+            }
+            if backend == "sqlite":
+                cur.execute("PRAGMA table_info(lesson_memory)")
+                existing_columns = {row["name"] for row in cur.fetchall()}
+            else:
+                cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='lesson_memory'")
+                existing_columns = {row["column_name"] for row in cur.fetchall()}
+            for column, definition in lesson_columns.items():
+                if column not in existing_columns:
+                    cur.execute(f"ALTER TABLE lesson_memory ADD COLUMN {column} {definition}")
+            cur.execute("INSERT INTO schema_migrations(version) VALUES(1) ON CONFLICT DO NOTHING")
+            version = 1
+
+        if version < 2:
+            for statement in [
+                "CREATE INDEX IF NOT EXISTS idx_chats_user_created ON chats(user_email, created_at DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_messages_chat_order ON messages(chat_id, id)",
+                "CREATE INDEX IF NOT EXISTS idx_goals_user_status_updated ON goals(user_email, status, updated_at DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_goal_order ON tasks(goal_id, task_order, due_date, id)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_goal_status_completed ON tasks(goal_id, status, completed_at, id)",
+                "CREATE INDEX IF NOT EXISTS idx_sessions_goal_date ON study_sessions(goal_id, study_date)"
+            ]:
+                cur.execute(statement)
+            cur.execute("INSERT INTO schema_migrations(version) VALUES(2) ON CONFLICT DO NOTHING")
+            version = 2
+        if version < 3:
+            if backend == "sqlite":
+                cur.execute("PRAGMA table_info(study_sessions)")
+                session_columns = {row["name"] for row in cur.fetchall()}
+            else:
+                cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='study_sessions'")
+                session_columns = {row["column_name"] for row in cur.fetchall()}
+            if "session_key" not in session_columns:
+                cur.execute("ALTER TABLE study_sessions ADD COLUMN session_key TEXT")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_session_key ON study_sessions(goal_id, session_key) WHERE session_key IS NOT NULL")
+            cur.execute("INSERT INTO schema_migrations(version) VALUES(3) ON CONFLICT DO NOTHING")
+            version = 3
+        if version < 4:
+            if backend == "sqlite":
+                cur.execute("PRAGMA table_info(goals)")
+                goal_columns = {row["name"] for row in cur.fetchall()}
+            else:
+                cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='goals'")
+                goal_columns = {row["column_name"] for row in cur.fetchall()}
+            if "roadmap_intensity" not in goal_columns:
+                cur.execute("ALTER TABLE goals ADD COLUMN roadmap_intensity TEXT DEFAULT 'Balanced'")
+            cur.execute("INSERT INTO schema_migrations(version) VALUES(4) ON CONFLICT DO NOTHING")
+            version = 4
+        if version < 5:
+            for table in ("goals", "study_planner"):
+                if backend == "sqlite":
+                    cur.execute(f"PRAGMA table_info({table})")
+                    columns = {row["name"] for row in cur.fetchall()}
+                else:
+                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?", (table,))
+                    columns = {row["column_name"] for row in cur.fetchall()}
+                if "daily_time_label" not in columns:
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN daily_time_label TEXT")
+            if backend == "postgresql":
+                cur.execute("ALTER TABLE goals ALTER COLUMN daily_hours TYPE NUMERIC(4,2) USING daily_hours::numeric")
+                cur.execute("ALTER TABLE study_planner ALTER COLUMN daily_hours TYPE NUMERIC(4,2) USING daily_hours::numeric")
+            cur.execute("INSERT INTO schema_migrations(version) VALUES(5) ON CONFLICT DO NOTHING")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 def create_goal(
      user_email,
      goal_name,
@@ -489,8 +534,11 @@ def create_goal(
      daily_hours=2,
      roadmap="",
      subjects="",
-     weak_subjects=""        
+     weak_subjects="",
+     roadmap_intensity="Balanced",
+     daily_time_label=None
 ):
+    daily_hours, daily_time_label = parse_daily_time(daily_hours, daily_time_label)
     conn = get_db()
     cur = conn.cursor()
 
@@ -504,11 +552,13 @@ def create_goal(
             priority,
             target_date,
             daily_hours,
+            daily_time_label,
+            roadmap_intensity,
             roadmap,
             subjects,
             weak_subjects
         )
-        VALUES(?,?,?,?,?,?,?,?,?,?)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
         """, (
             user_email,
             goal_name,
@@ -517,6 +567,8 @@ def create_goal(
             priority,
             target_date,
             daily_hours,
+            daily_time_label,
+            roadmap_intensity,
             roadmap,
             subjects,
             weak_subjects
@@ -661,8 +713,11 @@ def update_goal(
     daily_hours,
     roadmap,
     subjects,
-    weak_subjects
+    weak_subjects,
+    roadmap_intensity="Balanced",
+    daily_time_label=None
 ):
+    daily_hours, daily_time_label = parse_daily_time(daily_hours, daily_time_label)
 
     conn = get_db()
     cur = conn.cursor()
@@ -678,6 +733,8 @@ def update_goal(
             priority = ?,
             target_date = ?,
             daily_hours = ?,
+            daily_time_label = ?,
+            roadmap_intensity = ?,
             roadmap = ?,
             subjects = ?,
             weak_subjects = ?,
@@ -690,6 +747,8 @@ def update_goal(
             priority,
             target_date,
             daily_hours,
+            daily_time_label,
+            roadmap_intensity,
             roadmap,
             subjects,
             weak_subjects,
@@ -727,14 +786,25 @@ def create_task(
     title,
     description="",
     estimated_minutes=30,
-    due_date=None
+    due_date=None,
+    user_email=None,
 ):
 
     conn = get_db()
     cur = conn.cursor()
 
     try:
-
+        # Roadmap saves and manual task creation lock the same parent row.
+        # SQLite takes its write reservation here; PostgreSQL locks the goal.
+        cur.execute("BEGIN IMMEDIATE")
+        lock = " FOR UPDATE" if database_backend() == "postgresql" else ""
+        if user_email is None:
+            cur.execute("SELECT id FROM goals WHERE id=?" + lock, (goal_id,))
+        else:
+            cur.execute("SELECT id FROM goals WHERE id=? AND user_email=?" + lock, (goal_id, user_email))
+        if not cur.fetchone():
+            conn.rollback()
+            return None
         cur.execute("""
         INSERT INTO tasks(
             goal_id,
@@ -757,8 +827,8 @@ def create_task(
         return cur.lastrowid
 
     except Exception as e:
-
-        print(f"Create Task Error: {e}")
+        conn.rollback()
+        app.logger.error("Task creation failed (category=%s)", type(e).__name__)
         return None
 
     finally:
@@ -850,14 +920,16 @@ def sync_planner_position(user_email, goal_id):
     cur = conn.cursor()
     try:
         cur.execute("BEGIN IMMEDIATE")
-        cur.execute("SELECT id FROM goals WHERE id=? AND user_email=?", (goal_id, user_email))
+        goal_lock = " FOR UPDATE" if database_backend() == "postgresql" else ""
+        cur.execute("SELECT id FROM goals WHERE id=? AND user_email=?" + goal_lock, (goal_id, user_email))
         if not cur.fetchone():
             conn.rollback()
             return None
         if shared_state_goal_id(cur, user_email) != goal_id:
             conn.rollback()
             return None
-        cur.execute("SELECT * FROM tasks WHERE goal_id=? AND status='pending' ORDER BY task_order ASC, id ASC LIMIT 1", (goal_id,))
+        task_lock = " FOR UPDATE" if database_backend() == "postgresql" else ""
+        cur.execute("SELECT * FROM tasks WHERE goal_id=? AND status='pending' ORDER BY task_order ASC, id ASC LIMIT 1" + task_lock, (goal_id,))
         task = cur.fetchone()
         if not task:
             conn.commit()
@@ -906,7 +978,8 @@ def sync_learning_memory(user_email, goal, task, last_completed_task=None, user_
     cur = conn.cursor()
     try:
         cur.execute("BEGIN IMMEDIATE")
-        cur.execute("SELECT * FROM goals WHERE id=? AND user_email=?", (goal["id"], user_email))
+        goal_lock = " FOR UPDATE" if database_backend() == "postgresql" else ""
+        cur.execute("SELECT * FROM goals WHERE id=? AND user_email=?" + goal_lock, (goal["id"], user_email))
         current_goal = cur.fetchone()
         if not current_goal or shared_state_goal_id(cur, user_email) != goal["id"]:
             conn.rollback()
@@ -914,7 +987,8 @@ def sync_learning_memory(user_email, goal, task, last_completed_task=None, user_
         # Caller snapshots can be stale (notably on /ask). Derive progression
         # from tasks after acquiring the write lock for every call path.
         goal = current_goal
-        cur.execute("SELECT * FROM tasks WHERE goal_id=? AND status='pending' ORDER BY task_order ASC, id ASC LIMIT 1", (goal["id"],))
+        task_lock = " FOR UPDATE" if database_backend() == "postgresql" else ""
+        cur.execute("SELECT * FROM tasks WHERE goal_id=? AND status='pending' ORDER BY task_order ASC, id ASC LIMIT 1" + task_lock, (goal["id"],))
         task = cur.fetchone()
         if replace_last_completed:
             cur.execute("SELECT title FROM tasks WHERE goal_id=? AND status='completed' ORDER BY COALESCE(completed_at, '') DESC, id DESC LIMIT 1", (goal["id"],))
@@ -1033,11 +1107,12 @@ def set_task_completion(task_id, user_email, completed):
     cur = conn.cursor()
     try:
         cur.execute("BEGIN IMMEDIATE")
+        task_lock = " FOR UPDATE OF t, g" if database_backend() == "postgresql" else ""
         cur.execute("""
             SELECT t.*, g.user_email
             FROM tasks t JOIN goals g ON g.id = t.goal_id
             WHERE t.id = ?
-        """, (task_id,))
+        """ + task_lock, (task_id,))
         task = cur.fetchone()
         if not task:
             conn.rollback()
@@ -1156,7 +1231,7 @@ def delete_task(task_id):
     finally:
 
         conn.close()
-def save_study_session(goal_id, minutes):
+def save_study_session(goal_id, minutes, session_key=None):
 
     conn = get_db()
     cur = conn.cursor()
@@ -1165,29 +1240,13 @@ def save_study_session(goal_id, minutes):
 
         today = datetime.now().strftime("%Y-%m-%d")
 
-        cur.execute("""
-        INSERT INTO study_sessions(
-            goal_id,
-            study_date,
-            minutes
-        )
-        VALUES(?,?,?)
-        """, (
-            goal_id,
-            today,
-            minutes
-        ))
-
-        # Goal Stats Update
-        cur.execute("""
-        UPDATE goal_stats
-        SET study_hours = study_hours + ?
-        WHERE goal_id = ?
-        """, (
-            minutes / 60,
-            goal_id
-        ))
-
+        if session_key:
+            cur.execute("INSERT OR IGNORE INTO study_sessions(goal_id,study_date,minutes,session_key) VALUES(?,?,?,?)",
+                        (goal_id, today, minutes, session_key))
+        else:
+            cur.execute("INSERT INTO study_sessions(goal_id,study_date,minutes) VALUES(?,?,?)",
+                        (goal_id, today, minutes))
+        update_progress(goal_id, conn=conn)
         conn.commit()
 
         return True
@@ -1359,75 +1418,32 @@ def get_dashboard_stats(goal_id):
         print(f"Dashboard Stats Error: {e}")
 
         return None
-def update_progress(goal_id):
-
-    conn = sqlite3.connect(app.config.get("DATABASE_PATH", "eka_ai.db"))
-    conn.row_factory = sqlite3.Row
+def update_progress(goal_id, conn=None):
+    owns_connection = conn is None
+    conn = conn or get_db()
     cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT COUNT(*) AS total FROM tasks WHERE goal_id=? AND status='completed'", (goal_id,))
+        completed_tasks = cursor.fetchone()["total"]
+        cursor.execute("SELECT COUNT(*) AS total FROM tasks WHERE goal_id=? AND status='pending'", (goal_id,))
+        pending_tasks = cursor.fetchone()["total"]
+        cursor.execute("SELECT COALESCE(SUM(minutes),0) AS total FROM study_sessions WHERE goal_id=?", (goal_id,))
+        study_hours = round(cursor.fetchone()["total"] / 60, 1)
+        total_xp = completed_tasks * 20 + int(study_hours * 10)
+        level = total_xp // 100 + 1
+        cursor.execute("UPDATE goals SET xp=?, level=? WHERE id=?", (total_xp, level, goal_id))
+        cursor.execute("""
+            INSERT OR REPLACE INTO goal_stats(
+                goal_id, completed_tasks, pending_tasks, study_hours, total_xp, current_level
+            ) VALUES (?,?,?,?,?,?)
+        """, (goal_id, completed_tasks, pending_tasks, study_hours, total_xp, level))
+        if owns_connection:
+            conn.commit()
+        return True
+    finally:
+        if owns_connection:
+            conn.close()
 
-    # Completed Tasks
-    cursor.execute("""
-        SELECT COUNT(*) as total
-        FROM tasks
-    WHERE goal_id=? AND status='completed'
-    """, (goal_id,))
-    completed_tasks = cursor.fetchone()["total"]
-
-    # Pending Tasks
-    cursor.execute("""
-        SELECT COUNT(*) as total
-        FROM tasks
-    WHERE goal_id=? AND status='pending'
-    """, (goal_id,))
-    pending_tasks = cursor.fetchone()["total"]
-
-    # Study Time
-    cursor.execute("""
-        SELECT COALESCE(SUM(minutes),0) as total
-        FROM study_sessions
-        WHERE goal_id=?
-    """, (goal_id,))
-    study_minutes = cursor.fetchone()["total"]
-
-    study_hours = round(study_minutes / 60, 1)
-
-    # Preserve the established planner rule: 20 XP per completed task,
-    # plus 10 XP per whole study hour.
-    total_xp = completed_tasks * 20 + int(study_hours * 10)
-
-    # Level Formula
-    level = (total_xp // 100) + 1
-
-    cursor.execute("""
-        UPDATE goals
-        SET xp=?,
-            level=?
-        WHERE id=?
-    """, (total_xp, level, goal_id))
-
-    cursor.execute("""
-        INSERT OR REPLACE INTO goal_stats(
-            goal_id,
-            completed_tasks,
-            pending_tasks,
-            study_hours,
-            total_xp,
-            current_level
-        )
-        VALUES (?,?,?,?,?,?)
-    """, (
-        goal_id,
-        completed_tasks,
-        pending_tasks,
-        study_hours,
-        total_xp,
-        level
-    ))
-
-    conn.commit()
-    conn.close()
-
-    return True
 EXAM_SYLLABI = {
     "UPSC": "Prelims: history, geography, polity, economy, environment, science, current affairs. Mains: essay, GS I-IV, optional subject, ethics, answer writing.",
     "SSC CGL": "General intelligence, general awareness, quantitative aptitude, English comprehension, tier-wise practice.",
@@ -1457,6 +1473,8 @@ def generate_ai_roadmap(
     daily_hours,
     subjects,
     weak_subjects,
+    intensity="Balanced",
+    daily_time_label=None,
     strict_json=False
 ):
 
@@ -1476,7 +1494,7 @@ CRITICAL OUTPUT CONTRACT:
 Return exactly one valid JSON object and nothing else.
 Do not use Markdown fences, explanations, headings, apologies, or comments.
 The first character must be { and the final character must be }.
-Include a non-empty months array, each month with weeks, and each week with at least one task containing title, description, and minutes.
+Include a non-empty months array, weekly objectives, and daily tasks. Every task must contain title, what to understand, a practical activity, expected outcome, completion criteria, and minutes.
 """
 
     prompt = f"""
@@ -1492,7 +1510,12 @@ Target Date:
 {target_date}
 
 Daily Study Hours:
-{daily_hours}
+{daily_time_label or (str(daily_hours) + " hours")}
+
+Roadmap Intensity:
+{intensity}
+
+Starting skill level: Not provided. Do not assume or claim a level; start with a brief prerequisite check.
 
 Subjects:
 {subjects}
@@ -1510,7 +1533,11 @@ IMPORTANT RULES:
 - Generate ONLY Month 1.
 - Month number must be 1.
 - Maximum 4 weeks.
-- Maximum 3 tasks per week.
+- Each week has an objective, assessment, milestone, and 1-5 specific daily tasks.
+- Treat each task as one day's study assignment unless multiple tasks share an explicit day number.
+- The combined minutes for tasks sharing a day must not exceed the available daily time budget.
+- Across the month include foundations, practical work, revision, assessment and measurable milestones.
+- Never use vague task titles or invent the student's skill level.
 - Return ONLY valid JSON.
 - Do not use markdown.
 - Do not include ```json.
@@ -1519,16 +1546,27 @@ IMPORTANT RULES:
 Structure:
 
 {{
+  "phases":[{{"name":"Foundations","weeks":[1],"milestone":""}}],
   "months":[
       {{
           "month":1,
+          "phase":"Foundations",
           "weeks":[
               {{
                   "week":1,
+                  "phase":"Foundations",
+                  "objective":"",
+                  "assessment":"",
+                  "milestone":"",
                   "tasks":[
                       {{
                           "title":"",
                           "description":"",
+                          "understand":"",
+                          "practical_activity":"",
+                          "expected_outcome":"",
+                          "completion_criteria":"",
+                          "day":1,
                           "minutes":60
                       }}
                   ]
@@ -1589,22 +1627,111 @@ def normalize_roadmap(roadmap):
                 title = task.get("title") or task.get("name") or task.get("topic") or task.get("chapter")
                 if not title:
                     continue
+                try:
+                    minutes = int(task.get("minutes") or task.get("estimated_minutes") or 60)
+                except (TypeError, ValueError):
+                    minutes = 0
                 normalized_tasks.append({
                     "title": str(title).strip(),
                     "description": str(task.get("description") or task.get("details") or "").strip(),
-                    "minutes": task.get("minutes") or task.get("estimated_minutes") or 60
+                    "understand": str(task.get("understand") or task.get("what_to_understand") or "").strip(),
+                    "practical_activity": str(task.get("practical_activity") or task.get("activity") or "").strip(),
+                    "expected_outcome": str(task.get("expected_outcome") or task.get("outcome") or "").strip(),
+                    "completion_criteria": str(task.get("completion_criteria") or task.get("success_criteria") or "").strip(),
+                    "minutes": minutes,
+                    "day": task.get("day", task.get("day_number"))
                 })
-            normalized_weeks.append({"week": week.get("week", week_index), "tasks": normalized_tasks})
-        normalized_months.append({"month": month.get("month", month_index), "weeks": normalized_weeks})
+            normalized_weeks.append({
+                "week": week.get("week", week_index),
+                "phase": str(week.get("phase") or month.get("phase") or "").strip(),
+                "objective": str(week.get("objective") or "").strip(),
+                "assessment": str(week.get("assessment") or "").strip(),
+                "milestone": str(week.get("milestone") or "").strip(),
+                "tasks": normalized_tasks
+            })
+        normalized_months.append({"month": month.get("month", month_index), "phase": month.get("phase", ""), "weeks": normalized_weeks})
 
-    return {"months": normalized_months}
+    phases = roadmap.get("phases", [])
+    if not isinstance(phases, list):
+        phases = []
+    return {"phases": phases, "months": normalized_months}
+
+
+def validate_roadmap(roadmap, daily_minutes=None):
+    if not isinstance(roadmap, dict) or not isinstance(roadmap.get("months"), list) or len(roadmap["months"]) != 1:
+        return False
+    phases = roadmap.get("phases")
+    if not isinstance(phases, list) or not 1 <= len(phases) <= 4 or any(
+        not isinstance(phase, dict) or not str(phase.get("name") or "").strip() for phase in phases
+    ):
+        return False
+    month = roadmap["months"][0]
+    try:
+        raw_month_number = month.get("month") if isinstance(month, dict) else None
+        if isinstance(raw_month_number, bool) or (isinstance(raw_month_number, float) and not raw_month_number.is_integer()) or int(raw_month_number) != 1:
+            return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    weeks = month.get("weeks") if isinstance(month, dict) else None
+    if not isinstance(weeks, list) or not 1 <= len(weeks) <= 4:
+        return False
+    if daily_minutes is not None:
+        try:
+            daily_minutes = float(daily_minutes)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(daily_minutes) or daily_minutes <= 0:
+            return False
+    seen_weeks = set()
+    task_count = 0
+    for week in weeks:
+        if not isinstance(week, dict):
+            return False
+        try:
+            raw_week_number = week.get("week")
+            if isinstance(raw_week_number, bool) or (isinstance(raw_week_number, float) and not raw_week_number.is_integer()):
+                return False
+            week_number = int(raw_week_number)
+        except (TypeError, ValueError):
+            return False
+        if week_number not in range(1, 5) or week_number in seen_weeks:
+            return False
+        seen_weeks.add(week_number)
+        week_tasks = week.get("tasks")
+        if not all(str(week.get(field) or "").strip() for field in ("phase", "objective", "assessment", "milestone")):
+            return False
+        if not isinstance(week_tasks, list) or not 1 <= len(week_tasks) <= 5:
+            return False
+        daily_loads = {}
+        for task_index, task in enumerate(week_tasks):
+            if not isinstance(task, dict):
+                return False
+            task_count += 1
+            if not all(str(task.get(field) or "").strip() for field in (
+                "title", "description", "understand", "practical_activity", "expected_outcome", "completion_criteria"
+            )):
+                return False
+            minutes = task.get("minutes")
+            if isinstance(minutes, bool) or not isinstance(minutes, int) or not 5 <= minutes <= 480:
+                return False
+            day = task.get("day")
+            if day is not None:
+                if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 7:
+                    return False
+                day_key = ("day", day)
+            else:
+                # Without an explicit day each task is an individual daily
+                # assignment, rather than an implicit same-day bundle.
+                day_key = ("task", task_index)
+            daily_loads[day_key] = daily_loads.get(day_key, 0) + minutes
+        if daily_minutes is not None and any(load > daily_minutes for load in daily_loads.values()):
+            return False
+    if seen_weeks != set(range(1, len(weeks) + 1)):
+        return False
+    return task_count > 0
 
 def parse_ai_roadmap(ai_response):
-    """Parse a root months object directly, with safe extraction for extra text."""
-    print(
-        "Roadmap parser executing: file=%s line=%s" %
-        (os.path.abspath(parse_ai_roadmap.__code__.co_filename), parse_ai_roadmap.__code__.co_firstlineno)
-    )
+    """Parse and validate generated roadmap JSON without logging its content."""
     if not isinstance(ai_response, str):
         return None
 
@@ -1620,24 +1747,42 @@ def parse_ai_roadmap(ai_response):
 
     for candidate in candidates:
         parsed = normalize_roadmap(candidate)
-        if parsed is not None:
+        if validate_roadmap(parsed):
             return parsed
 
-    print("Roadmap Parse Error: response did not contain a roadmap JSON object")
+    app.logger.warning("Roadmap response failed structure validation")
     return None
+
+
+def _roadmap_task_description(month_number, week_number, week_data, task):
+    return "\n".join([
+        "Roadmap: Month %s, Week %s" % (month_number, week_number),
+        "Weekly objective: " + str(week_data.get("objective", "")),
+        (task.get("description") or "").strip(),
+        "Understand: " + task["understand"],
+        "Practical activity: " + task["practical_activity"],
+        "Expected outcome: " + task["expected_outcome"],
+        "Completion criteria: " + task["completion_criteria"],
+    ])
+
+
 def save_ai_roadmap(goal_id, roadmap):
-    """Persist both the complete roadmap and its ordered daily tasks atomically."""
+    """Persist a roadmap only when its task mapping is safe and transactional."""
     roadmap = normalize_roadmap(roadmap)
-    if not roadmap or not roadmap.get("months"):
+    if not roadmap:
         return False
 
     conn = get_db()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT target_date FROM goals WHERE id=?", (goal_id,))
+        cur.execute("BEGIN IMMEDIATE")
+        lock = " FOR UPDATE" if database_backend() == "postgresql" else ""
+        cur.execute("SELECT target_date,daily_hours,daily_time_label,roadmap FROM goals WHERE id=?" + lock, (goal_id,))
         goal = cur.fetchone()
         if not goal:
+            conn.rollback()
             return False
+        daily_budget = max(5, int(float(goal["daily_hours"] or 2) * 60))
 
         tasks = []
         for month in roadmap.get("months", []):
@@ -1647,29 +1792,97 @@ def save_ai_roadmap(goal_id, roadmap):
                     if title:
                         tasks.append((month.get("month", 1), week.get("week", 1), task))
         if not tasks:
+            conn.rollback()
             return False
 
-        # A generated roadmap is immutable after it is saved; this prevents duplicates.
-        cur.execute("SELECT COUNT(*) AS count FROM tasks WHERE goal_id=?", (goal_id,))
-        if cur.fetchone()["count"]:
+        cur.execute("SELECT * FROM tasks WHERE goal_id=? ORDER BY task_order, due_date, id", (goal_id,))
+        existing_tasks = [dict(row) for row in cur.fetchall()]
+        expected_titles = [task["title"].strip() for _, _, task in tasks]
+        existing_titles = [task["title"] for task in existing_tasks]
+
+        if existing_tasks:
+            if existing_titles != expected_titles:
+                conn.rollback()
+                return False
+            saved_roadmap = normalize_roadmap(goal["roadmap"]) if goal["roadmap"] else None
+            if goal["roadmap"]:
+                if saved_roadmap != roadmap:
+                    # Replacing an established plan could orphan completed work.
+                    conn.rollback()
+                    return False
+                # Repair incomplete task details even if the roadmap JSON was
+                # already stored. Keep task identity and completion history.
+                for order, (existing, (month_number, week_number, task)) in enumerate(zip(existing_tasks, tasks), start=1):
+                    week_data = next((week for month in roadmap["months"]
+                                      for week in month.get("weeks", [])
+                                      if int(week.get("week", -1)) == int(week_number)), {})
+                    description = _roadmap_task_description(month_number, week_number, week_data, task)
+                    cur.execute("UPDATE tasks SET description=?, estimated_minutes=?, task_order=? WHERE id=? AND goal_id=?",
+                                (description, task["minutes"], order, existing["id"], goal_id))
+                conn.commit()
+                return True
+
+            if not validate_roadmap(roadmap, daily_budget):
+                conn.rollback()
+                return False
+            scheduled_loads = {}
+            for existing, (_, _, task) in zip(existing_tasks, tasks):
+                key = existing["due_date"] or ("undated", existing["id"])
+                scheduled_loads[key] = scheduled_loads.get(key, 0) + task["minutes"]
+            if any(load > daily_budget for load in scheduled_loads.values()):
+                conn.rollback()
+                return False
+
+            # A matching legacy task list can be upgraded in place. Only its
+            # descriptive fields change; IDs, status, completed_at and XP stay.
+            for order, (existing, (month_number, week_number, task)) in enumerate(zip(existing_tasks, tasks), start=1):
+                week_data = next((week for month in roadmap["months"]
+                                  for week in month.get("weeks", [])
+                                  if int(week.get("week", -1)) == int(week_number)), {})
+                description = _roadmap_task_description(month_number, week_number, week_data, task)
+                cur.execute("UPDATE tasks SET description=?, estimated_minutes=?, task_order=? WHERE id=? AND goal_id=?",
+                            (description, task["minutes"], order, existing["id"], goal_id))
+            cur.execute("UPDATE goals SET roadmap=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (json.dumps(roadmap), goal_id))
+            conn.commit()
             return True
+
+        if not validate_roadmap(roadmap, daily_budget):
+            conn.rollback()
+            return False
 
         today = datetime.now().date()
         try:
             target = datetime.strptime(goal["target_date"], "%Y-%m-%d").date()
-            days_available = max((target - today).days + 1, 1)
+            days_available = min(max((target - today).days + 1, 1), 28)
         except (TypeError, ValueError):
             days_available = len(tasks)
 
         total_tasks = len(tasks)
+        scheduled = []
+        daily_loads = {}
         for index, (month_number, week_number, task) in enumerate(tasks, start=1):
             # Spread a long plan across its deadline; compress it when the
             # deadline is close so multiple ordered tasks can share a day.
             day_offset = round((index - 1) * (days_available - 1) / max(total_tasks - 1, 1))
             due_date = (today + timedelta(days=day_offset)).strftime("%Y-%m-%d")
+            daily_loads[due_date] = daily_loads.get(due_date, 0) + task["minutes"]
+            scheduled.append((month_number, week_number, task, index, due_date))
+        if any(load > daily_budget for load in daily_loads.values()):
+            conn.rollback()
+            return False
+
+        for month_number, week_number, task, index, due_date in scheduled:
             description = (task.get("description") or "").strip()
             label = "Roadmap: Month %s, Week %s" % (month_number, week_number)
-            description = label + ("\n" + description if description else "")
+            detail_lines = [
+                "Understand: " + task["understand"],
+                "Practical activity: " + task["practical_activity"],
+                "Expected outcome: " + task["expected_outcome"],
+                "Completion criteria: " + task["completion_criteria"],
+            ]
+            week_data = next((week for month in roadmap["months"] if month.get("month") == month_number for week in month.get("weeks", []) if week.get("week") == week_number), {})
+            description = "\n".join([label, "Weekly objective: " + str(week_data.get("objective", "")), description] + detail_lines)
             cur.execute("""
             INSERT INTO tasks(goal_id, title, description, estimated_minutes, due_date, task_order)
             VALUES(?,?,?,?,?,?)
@@ -1680,12 +1893,12 @@ def save_ai_roadmap(goal_id, roadmap):
 
         cur.execute("UPDATE goals SET roadmap=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (json.dumps(roadmap), goal_id))
+        update_progress(goal_id, conn=conn)
         conn.commit()
-        update_progress(goal_id)
         return True
-    except Exception as e:
+    except Exception as error:
         conn.rollback()
-        app.logger.error("Roadmap save failed (category=%s)", type(e).__name__)
+        app.logger.error("Roadmap save failed (category=%s)", type(error).__name__)
         return False
     finally:
         conn.close()
@@ -1727,7 +1940,9 @@ def api_generate_roadmap():
             goal["target_date"],
             goal["daily_hours"],
             goal["subjects"],
-            goal["weak_subjects"]
+            goal["weak_subjects"],
+            goal["roadmap_intensity"],
+            goal["daily_time_label"]
         )
     except Exception as e:
         app.logger.error("Roadmap generation failed (category=%s)", type(e).__name__)
@@ -1743,6 +1958,8 @@ def api_generate_roadmap():
                 goal["daily_hours"],
                 goal["subjects"],
                 goal["weak_subjects"],
+                goal["roadmap_intensity"],
+                goal["daily_time_label"],
                 strict_json=True
             )
         except Exception as e:
@@ -1758,7 +1975,10 @@ def api_generate_roadmap():
         }), 422
 
     if not save_ai_roadmap(goal_id, roadmap):
-        return jsonify({"success": False, "message": "Roadmap could not be saved"}), 500
+        return jsonify({
+            "success": False,
+            "message": "Roadmap could not be safely saved because existing tasks conflict with the generated plan or the daily time budget. Your current task history was preserved."
+        }), 409
 
     user_email = goal["user_email"]
     today_task = sync_planner_position(user_email, goal_id)
@@ -1834,7 +2054,8 @@ def api_create_goal():
         description=data.get("description", ""), category=data.get("category", "Study"),
         priority=data.get("priority", "Medium"), target_date=data.get("target_date"),
         daily_hours=data.get("daily_hours", 2), roadmap=data.get("roadmap", ""),
-        subjects=data.get("subjects", ""), weak_subjects=data.get("weak_subjects", ""))
+        subjects=data.get("subjects", ""), weak_subjects=data.get("weak_subjects", ""),
+        roadmap_intensity=data.get("roadmap_intensity", "Balanced"), daily_time_label=data.get("daily_time_label"))
     if goal_id:
         return jsonify({"success": True, "goal_id": goal_id}), 201
     return jsonify({"success": False, "message": "Goal creation failed"}), 500
@@ -1853,7 +2074,8 @@ def api_update_goal(goal_id):
         data.get("description", existing["description"]), data.get("category", existing["category"]),
         data.get("priority", existing["priority"]), data.get("target_date", existing["target_date"]),
         data.get("daily_hours", existing["daily_hours"]), data.get("roadmap", existing["roadmap"]),
-        data.get("subjects", existing["subjects"]), data.get("weak_subjects", existing["weak_subjects"]))
+        data.get("subjects", existing["subjects"]), data.get("weak_subjects", existing["weak_subjects"]),
+        data.get("roadmap_intensity", existing["roadmap_intensity"]), data.get("daily_time_label", existing["daily_time_label"]))
     if not success:
         return jsonify({"success": False, "message": "Goal update failed"}), 500
     return jsonify({"success": True, "goal": dict(get_goal(goal_id))})
@@ -1912,7 +2134,7 @@ def api_create_task():
     _, status = owned_goal_status(goal_id, current_user)
     if status != 200:
         return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
-    task_id = create_task(goal_id, data["title"], data.get("description", ""), data.get("estimated_minutes", 30), data.get("due_date"))
+    task_id = create_task(goal_id, data["title"], data.get("description", ""), data.get("estimated_minutes", 30), data.get("due_date"), user_email=current_user)
     if task_id:
         return jsonify({"success": True, "task_id": task_id}), 201
     return jsonify({"success": False, "message": "Task creation failed"}), 500
@@ -2019,10 +2241,13 @@ def api_save_study_session():
     if status != 200:
         return jsonify({"success": False, "message": "Goal not found" if status == 404 else "Goal does not belong to this account"}), status
 
-    success = save_study_session(
-        goal_id=data["goal_id"],
-        minutes=data["minutes"]
-    )
+    minutes = data.get("minutes")
+    session_key = data.get("session_id")
+    if not isinstance(minutes, int) or not 1 <= minutes <= 720:
+        return jsonify({"success": False, "message": "minutes must be between 1 and 720"}), 400
+    if session_key is not None and (not isinstance(session_key, str) or not 1 <= len(session_key) <= 80):
+        return jsonify({"success": False, "message": "session_id is invalid"}), 400
+    success = save_study_session(goal_id=goal["id"], minutes=minutes, session_key=session_key)
 
     if success:
         return jsonify({
@@ -2171,10 +2396,111 @@ def last_chat():
         return redirect(f"/chat/{row['id']}")
 
     return redirect("/new_chat")
+
+
+def selected_lesson_context(user_email, goal_id_value=None, task_id_value=None):
+    """Resolve selected lesson context using authenticated ownership only."""
+    if goal_id_value in (None, "") and task_id_value in (None, ""):
+        return None, None
+    try:
+        goal_id = int(goal_id_value) if goal_id_value not in (None, "") else None
+        task_id = int(task_id_value) if task_id_value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None, ("Invalid study context", 400)
+    task = get_task(task_id) if task_id is not None else None
+    if task_id is not None and not task:
+        return None, ("Task not found", 404)
+    if task is not None:
+        if goal_id is not None and task["goal_id"] != goal_id:
+            return None, ("Task does not belong to this goal", 403)
+        goal_id = task["goal_id"]
+    goal, status = owned_goal_status(goal_id, user_email)
+    if status != 200:
+        return None, ("Goal not found" if status == 404 else "Goal does not belong to this account", status)
+    task = task or get_current_task(goal_id)
+    return {
+        "goal_id": goal_id,
+        "goal_name": goal["goal_name"],
+        "task_id": task["id"] if task else None,
+        "task_title": task["title"] if task else None,
+        "task_description": task["description"] if task else "",
+        "task_status": task["status"] if task else None,
+    }, None
+
+
+@app.route("/api/whiteboard/visualize", methods=["POST"])
+def api_whiteboard_visualize():
+    current_user, error = require_api_user()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    prompt = data.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 1200:
+        return jsonify({"success": False, "message": "Enter a visual question of up to 1200 characters."}), 400
+    context, context_error = selected_lesson_context(current_user, data.get("goal_id"), data.get("task_id"))
+    if context_error:
+        message, status = context_error
+        return jsonify({"success": False, "message": message}), status
+
+    lesson = ""
+    if context:
+        lesson = ("Explicitly selected lesson: %s. Task: %s. Details: %s.\n" % (
+            context["goal_name"], context["task_title"] or "No pending task", context["task_description"] or ""
+        ))
+    visual_prompt = f"""Create a concise educational whiteboard drawing for this request.
+{lesson}Student request: {prompt.strip()}
+Return JSON only with shape {{"objects":[...]}}. Never return executable code or markup.
+Allow at most 40 objects. Each object has type text, rect, circle, line, or arrow;
+x and y are integers from 0 to 1000; width and height (for rect/circle) are integers
+from 1 to 500. Text objects require a text string up to 240 characters. Line/arrow
+objects use x,y,x2,y2 integer endpoints in 0..1000. Include color only as one of
+black, blue, green, orange, purple, red. Use a clean readable layout."""
+    try:
+        raw = generate_ai_response(visual_prompt, json_mode=True)
+        payload = json.loads(raw)
+        objects = payload.get("objects") if isinstance(payload, dict) else None
+        if not isinstance(objects, list) or len(objects) > 40:
+            raise ValueError("objects")
+        allowed_types = {"text", "rect", "circle", "line", "arrow"}
+        allowed_colors = {"black", "blue", "green", "orange", "purple", "red"}
+        for item in objects:
+            if not isinstance(item, dict) or item.get("type") not in allowed_types:
+                raise ValueError("object type")
+            for key in ("x", "y"):
+                value = item.get(key)
+                if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000:
+                    raise ValueError("coordinate")
+            if item["type"] in {"rect", "circle"}:
+                for key in ("width", "height"):
+                    value = item.get(key)
+                    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 500:
+                        raise ValueError("size")
+            if item["type"] in {"line", "arrow"}:
+                for key in ("x2", "y2"):
+                    value = item.get(key)
+                    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000:
+                        raise ValueError("endpoint")
+            if item["type"] == "text" and (not isinstance(item.get("text"), str) or not item["text"].strip() or len(item["text"]) > 240):
+                raise ValueError("text")
+            if item.get("color", "blue") not in allowed_colors:
+                raise ValueError("color")
+        return jsonify({"success": True, "objects": objects})
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return jsonify({"success": False, "message": "The visual explanation could not be safely formatted. Please try a simpler request."}), 502
+    except Exception as provider_error:
+        app.logger.warning("Whiteboard generation failed (category=%s)", type(provider_error).__name__)
+        return jsonify({"success": False, "message": "The visual explanation is temporarily unavailable. Please retry."}), 503
+
+
 @app.route("/new_chat")
 def new_chat():
     if "user" not in session:
         return redirect("/login")
+
+    context, context_error = selected_lesson_context(
+        session["user"]["email"], request.args.get("goal_id"), request.args.get("task_id"))
+    if context_error:
+        return context_error
 
     conn = get_db()
     cur = conn.cursor()
@@ -2189,6 +2515,8 @@ def new_chat():
     chat_id = cur.lastrowid
     conn.close()
 
+    if context:
+        return redirect(url_for("chat", chat_id=chat_id, goal_id=context["goal_id"], task_id=context["task_id"]))
     return redirect(f"/chat/{chat_id}")
 
 
@@ -2213,6 +2541,12 @@ def chat(chat_id):
         conn.close()
         return "Chat not found", 404
 
+    lesson_context, context_error = selected_lesson_context(
+        session["user"]["email"], request.args.get("goal_id"), request.args.get("task_id"))
+    if context_error:
+        conn.close()
+        return context_error
+
     cur.execute("""
         SELECT role, message
         FROM messages
@@ -2232,11 +2566,21 @@ ORDER BY created_at DESC
     all_chats = cur.fetchall()
     conn.close()
 
+    timer_goal_id = lesson_context["goal_id"] if lesson_context else None
+    if timer_goal_id is None:
+        state_conn = get_db()
+        try:
+            timer_goal_id = shared_state_goal_id(state_conn.cursor(), session["user"]["email"])
+        finally:
+            state_conn.close()
     return render_template(
         "chat.html",
         chat_id=chat_id,
         messages=messages,
-        all_chats=all_chats
+        all_chats=all_chats,
+        lesson_context=lesson_context,
+        current_user_email=session["user"]["email"],
+        timer_goal_id=timer_goal_id
     )
 
 
@@ -2308,6 +2652,7 @@ def delete_chat():
 user_limits = {}
 MAX_DAILY_MESSAGES = 25
 chat_history = {}
+AI_UNAVAILABLE_MESSAGE = "Sorry, the AI service is temporarily unavailable. Please try again."
 
 
 def generate_chat_title(first_message):
@@ -2496,11 +2841,13 @@ What are we conquering today?
       personalities["Kai Sensei"])
 
 
-def ask_ai(prompt, chat_id, user_id="default"):
+def ask_ai(prompt, chat_id, user_id="default", selected_goal=None, selected_task=None):
     try:
         memory=load_memory(user_id)
-        planner = load_study_planner(user_id)
-        active_goal = get_active_goal(user_id)
+        # Learning task context is opt-in: only a server-verified goal passed
+        # by the selected learning session may influence this chat.
+        planner = load_study_planner(user_id) if selected_goal else None
+        active_goal = selected_goal
         active_task = None
         if active_goal:
             command = (prompt or "").strip().lower()
@@ -2508,9 +2855,29 @@ def ask_ai(prompt, chat_id, user_id="default"):
                 active_task = skip_current_task(active_goal["id"])
             else:
                 active_task = get_current_task(active_goal["id"])
+                if selected_task and selected_task["goal_id"] == active_goal["id"] and selected_task["status"] == "pending":
+                    active_task = get_task(selected_task["id"])
             sync_planner_position(user_id, active_goal["id"])
             sync_learning_memory(user_id, active_goal, active_task, user_message=prompt)
-        planner_data = planner_summary(planner)
+        planner_data = planner_summary(planner) if selected_goal else None
+        if selected_goal:
+            selected_week = 1
+            if active_task and "Week " in (active_task["description"] or ""):
+                try:
+                    selected_week = int(active_task["description"].split("Week ", 1)[1].split()[0].strip(" :,-"))
+                except (ValueError, IndexError):
+                    pass
+            planner_data = {
+                "goal": selected_goal["goal_name"],
+                "daily_hours": selected_goal["daily_time_label"] or selected_goal["daily_hours"],
+                "roadmap": selected_goal["roadmap"] or "Not generated yet",
+                "week": selected_week,
+                "day": active_task["task_order"] if active_task else 0,
+                "remaining_days": remaining_days(selected_goal["target_date"]),
+                "progress": int(selected_goal["xp"] or 0),
+                "subjects": selected_goal["subjects"] or "",
+                "weak_subjects": selected_goal["weak_subjects"] or "",
+            }
         planner_context = ""
         if planner_data:
          planner_context = f"""
@@ -2554,6 +2921,16 @@ Never switch chapters or choose a random topic. Only a user request to next topi
 skip, or change topic may advance to the next roadmap task.
 =========================================
 """
+        teaching_sequence = """
+TEACHING FLOW:
+- Use the conversation to identify whether this is assessment, explanation, learner response, feedback, practice, or recap.
+- For a new lesson, briefly check prior knowledge without assuming the learner's level.
+- Explain one small concept at a time with a clear example or analogy, then ask one focused question.
+- Evaluate the learner's answer before advancing. Give a small hint if needed, then a practical exercise.
+- Check understanding and summarize the concepts practiced before suggesting the next task.
+- Never claim that a planner task was completed, and never change task status. Only the learner's explicit planner action may do that.
+- If there is no selected task, continue normal free-form chat.
+"""
         print("Planner Exists:", planner is not None)
         saved_subject=""
         saved_chapter=""
@@ -2565,9 +2942,10 @@ skip, or change topic may advance to the next roadmap task.
         get_personality_prompt(saved_personality)
            )
         if memory:
-           saved_subject = memory["subject"] or ""
-           saved_chapter = memory["chapter"] or ""
-           saved_concept = memory["current_concept"] or ""
+           if selected_goal:
+               saved_subject = memory["subject"] or ""
+               saved_chapter = memory["chapter"] or ""
+               saved_concept = memory["current_concept"] or ""
            saved_language = memory["language"] or ""
            saved_difficulty = memory["difficulty"] or "Beginner"
            saved_personality = memory["mentor_personality"] or "Kai Sensei"
@@ -2842,7 +3220,7 @@ The goal is genuine understanding, not finishing the syllabus quickly.
 
 ACTIVE STUDY PLANNER RULES
 
-If an active study planner exists:
+If an ACTIVE STUDY PLANNER section is provided:
 
 Always use it as the student's primary long-term goal.
 
@@ -2873,7 +3251,7 @@ Never invent planner data.
 Only use the planner information provided in the Active Study Planner section.
 
 """
-        SYSTEM_PROMPT += "\n\n" + planner_context + daily_task_context
+        SYSTEM_PROMPT += "\n\n" + planner_context + daily_task_context + teaching_sequence
         conn = get_db()
         cur = conn.cursor()
         cur.execute("""
@@ -2927,12 +3305,13 @@ Current Concept: {chat_history[user_id]["current_concept"]}
 Language: {chat_history[user_id]["language"]}
          Conversation:
          {conversation}
-     Reply to only the latest user message.
-    """,
+    Reply to only the latest user message.
+    """
         response = generate_ai_response(prompt)
         return response
-    except Exception as e:
-        return f"AI ERROR: {str(e)}"
+    except Exception as error:
+        app.logger.error("AI response failed (category=%s)", type(error).__name__)
+        return AI_UNAVAILABLE_MESSAGE
 
 
 @app.route("/ask", methods=["POST"])
@@ -2945,6 +3324,15 @@ def ask():
     chat_id = data.get("chat_id")
     if not isinstance(chat_id, int) or not isinstance(prompt, str) or not prompt.strip():
         return jsonify({"success": False, "message": "A valid chat_id and prompt are required"}), 400
+    selected_goal = None
+    selected_task = None
+    if data.get("goal_id") is not None or data.get("task_id") is not None:
+        lesson_context, context_error = selected_lesson_context(user_id, data.get("goal_id"), data.get("task_id"))
+        if context_error:
+            message, status = context_error
+            return jsonify({"success": False, "message": message}), status
+        selected_goal = get_goal(lesson_context["goal_id"])
+        selected_task = get_task(lesson_context["task_id"]) if lesson_context["task_id"] else None
 
     if user_id not in user_limits:
         user_limits[user_id] = 0
@@ -2986,8 +3374,13 @@ def ask():
     chat_history[user_id]["chat_id"] = chat_id
     user_limits[user_id] += 1
 
-    result = ask_ai(prompt, chat_id, user_id)
-    memory = extract_memory(prompt, result)
+    result = ask_ai(prompt, chat_id, user_id, selected_goal=selected_goal, selected_task=selected_task)
+    provider_failed = result == AI_UNAVAILABLE_MESSAGE
+    try:
+      memory = extract_memory(prompt, result) if not provider_failed else None
+    except Exception as error:
+      app.logger.warning("Lesson memory extraction failed (category=%s)", type(error).__name__)
+      memory = None
     if memory:
       old = load_memory(user_id)
       save_memory(
@@ -3001,8 +3394,8 @@ def ask():
 )
 
     # Roadmap state is authoritative over conversational extraction.
-    active_goal = get_active_goal(user_id)
-    if active_goal:
+    active_goal = selected_goal
+    if active_goal and not provider_failed:
       sync_learning_memory(
           user_id,
           active_goal,
@@ -3021,7 +3414,11 @@ WHERE id=? AND user_email=?
 
     row = cur.fetchone()
     if row and row["title"] == "New Chat":
-        title = generate_chat_title(prompt)
+        try:
+            title = generate_chat_title(prompt) if not provider_failed else row["title"]
+        except Exception as error:
+            app.logger.warning("Chat title generation failed (category=%s)", type(error).__name__)
+            title = row["title"]
     else:
         title = row["title"]
 
@@ -3098,7 +3495,8 @@ def save_study_planner_route():
         data.get("daily_hours"),
         data.get("subjects"),
         data.get("weak_subjects"),
-        data.get("roadmap")
+        data.get("roadmap"),
+        data.get("daily_time_label")
     )
 
     if not success:
@@ -3123,7 +3521,7 @@ def load_study_planner_route():
         # Keep the old single-planner key for callers that have not migrated yet.
         "planner": ({
             "goal": planner["goal"], "targetDate": planner["target_date"],
-            "dailyTime": planner["daily_hours"], "subjects": planner["subjects"],
+            "dailyTime": planner.get("daily_time_label") or planner["daily_hours"], "subjects": planner["subjects"],
             "weakSubjects": planner["weak_subjects"], "roadmap": planner["roadmap"]
         } if planner else None)
     })
