@@ -527,6 +527,9 @@
       gap: 20px;
     }
 
+    .lesson-context-banner { width:min(900px,100%); margin:12px auto 0; display:flex; flex-wrap:wrap; gap:6px 12px; padding:12px 15px; border:1px solid rgba(168,85,247,.32); border-radius:14px; background:rgba(123,44,255,.1); color:var(--text); }
+    .lesson-context-banner span { color:var(--muted); }
+
     .empty-state {
       min-height: calc(100vh - 198px);
       display: flex;
@@ -959,6 +962,7 @@
 
 .study-planner-modal {
   width: min(560px, 100%);
+  max-height: calc(100dvh - 24px);
   padding: 26px;
   border-radius: 24px;
   background:
@@ -968,7 +972,10 @@
   box-shadow: 0 24px 80px rgba(0,0,0,.5), 0 0 60px rgba(123,44,255,.24);
   backdrop-filter: blur(24px);
   -webkit-backdrop-filter: blur(24px);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   animation: studyPlannerIn 240ms ease forwards;
 }
 
@@ -1222,6 +1229,11 @@ grid-column:auto;
 .study-planner-actions {
   justify-content: space-between;
   margin-top: 22px;
+  position: sticky;
+  bottom: -1px;
+  z-index: 2;
+  padding: 12px 0 2px;
+  background: rgba(13,13,13,.96);
 }
 
 .study-planner-actions .button {
@@ -1398,6 +1410,9 @@ body.study-planner-open {
       text-align: center;
       padding: 4px 0 12px;
     }
+
+    .focus-capsule-duration { display:flex; align-items:center; justify-content:space-between; gap:12px; color:var(--muted-soft); font-size:12px; margin-bottom:8px; }
+    .focus-capsule-duration select { min-height:34px; border:1px solid var(--border); border-radius:10px; padding:4px 9px; background:#15131c; color:var(--text); }
 
     .focus-capsule-actions {
       display: grid;
@@ -1583,6 +1598,19 @@ body.study-planner-open {
     @keyframes plannerDashboardIn { from { opacity:0; transform:translateY(8px) } to { opacity:1; transform:none } }
     @media (max-width:1050px) { .planner-metrics { grid-template-columns:repeat(3,1fr) } .planner-layout { grid-template-columns:1fr } }
     @media (max-width:640px) { .planner-dashboard, .full-roadmap-page { padding:16px; } .planner-dashboard-header { align-items:flex-start; flex-direction:column; } .planner-metrics { grid-template-columns:repeat(2,1fr); gap:9px; } .planner-card { padding:14px; } .full-roadmap-content { grid-template-columns:1fr; } .roadmap-detail-card.wide { grid-column:auto; } }
+    .mode-switch { display:flex; gap:6px; margin-left:10px; }
+    .mode-button, .board-tool { border:1px solid var(--border); border-radius:10px; background:#15121c; color:var(--text); padding:8px 11px; cursor:pointer; }
+    .mode-button[aria-pressed="true"], .board-tool.is-active { border-color:#a855f7; background:rgba(168,85,247,.2); }
+    .whiteboard { flex:1; min-height:0; padding:14px 20px 18px; display:flex; flex-direction:column; gap:10px; }
+    .whiteboard[hidden] { display:none; }
+    .board-toolbar { display:flex; flex-wrap:wrap; gap:7px; align-items:center; }
+    .board-stage { flex:1; min-height:180px; overflow:hidden; border:1px solid var(--border); border-radius:16px; background:#fbfbff; }
+    #whiteboardCanvas { width:100%; height:100%; min-height:180px; display:block; touch-action:none; cursor:crosshair; }
+    .board-ask { display:flex; gap:8px; }
+    .board-ask input { flex:1; min-width:0; border:1px solid var(--border); border-radius:12px; background:#111; color:var(--text); padding:12px; }
+    .board-status { min-height:18px; color:var(--muted-soft); font-size:13px; }
+    .board-status.error { color:#ff9eae; }
+    @media(max-width:600px) { .mode-switch { margin:8px 0 0; } .chat-header { flex-wrap:wrap; } .whiteboard { padding:10px; } .board-toolbar { gap:5px; } .board-tool { padding:7px 8px; font-size:12px; } }
     @media (max-width:820px) and (orientation:portrait) { .app-shell { display:flex !important; width:100%; min-width:0; } .chat-area { display:flex !important; flex:1 1 auto !important; width:100% !important; min-width:0 !important; opacity:1 !important; transform:none !important; } .sidebar { position:fixed; height:100dvh; } .sidebar:not(.is-open) { transform:translateX(-100%) !important; } }
   </style>
 </head>
@@ -1720,6 +1748,10 @@ body.study-planner-open {
             <div class="chat-heading-title" id="currentChatTitle">{{ ns.current_title }}</div>
             <div class="chat-heading-subtitle">Focused learning session</div>
           </div>
+          <div class="mode-switch" role="group" aria-label="Learning mode">
+            <button class="mode-button" type="button" id="tutorModeButton" aria-pressed="true">AI Tutor</button>
+            <button class="mode-button" type="button" id="whiteboardModeButton" aria-pressed="false">Whiteboard</button>
+          </div>
         </div>
 
         <div class="chat-actions">
@@ -1742,6 +1774,13 @@ body.study-planner-open {
           </div>
         </div>
       </header>
+
+      {% if lesson_context %}
+      <aside class="lesson-context-banner" aria-label="Selected study task">
+        <strong>Today's task · {{ lesson_context.goal_name }}</strong>
+        <span>{{ lesson_context.task_title or "No pending task for this goal" }}</span>
+      </aside>
+      {% endif %}
 
       <section class="messages" id="messages" aria-live="polite">
         <div class="messages-inner" id="messagesInner">
@@ -1811,6 +1850,28 @@ body.study-planner-open {
         </div>
       </section>
 
+      <section class="whiteboard" id="whiteboardPanel" hidden aria-label="Interactive whiteboard">
+        <div class="board-toolbar" role="toolbar" aria-label="Drawing tools">
+          <button class="board-tool is-active" type="button" data-board-tool="pen">Pen</button>
+          <button class="board-tool" type="button" data-board-tool="text">Text</button>
+          <button class="board-tool" type="button" data-board-tool="rect">Rectangle</button>
+          <button class="board-tool" type="button" data-board-tool="circle">Circle</button>
+          <button class="board-tool" type="button" data-board-tool="line">Line</button>
+          <button class="board-tool" type="button" data-board-tool="arrow">Arrow</button>
+          <button class="board-tool" type="button" data-board-tool="eraser">Eraser</button>
+          <button class="board-tool" type="button" id="boardUndo">Undo</button>
+          <button class="board-tool" type="button" id="boardRedo">Redo</button>
+          <button class="board-tool" type="button" id="boardClear">Clear</button>
+        </div>
+        <div class="board-stage"><canvas id="whiteboardCanvas" aria-label="Whiteboard drawing surface"></canvas></div>
+        <form class="board-ask" id="whiteboardAskForm">
+          <label class="sr-only" for="whiteboardPrompt">Ask for a visual explanation</label>
+          <input id="whiteboardPrompt" maxlength="1200" placeholder="Ask for a visual explanation…" required />
+          <button class="button primary" type="submit" id="whiteboardAskButton">Ask AI to draw</button>
+        </form>
+        <div class="board-status" id="whiteboardStatus" role="status" aria-live="polite"></div>
+      </section>
+
       <section class="composer-wrap" aria-label="Message composer">
         <form class="composer" id="chatForm">
           <label class="sr-only" for="promptInput">Message</label>
@@ -1849,18 +1910,24 @@ body.study-planner-open {
       <div class="focus-capsule-head">
         <div>
           <div class="focus-capsule-title" id="focusCapsuleTitle">Study Timer</div>
-          <div class="focus-capsule-subtitle" id="focusCapsuleSubtitle">Elapsed Time</div>
+        <div class="focus-capsule-subtitle" id="focusCapsuleSubtitle">Countdown</div>
         </div>
         <span class="focus-capsule-status" id="timerIndicator" aria-hidden="true"></span>
       </div>
 
-      <div class="focus-capsule-time" id="timerDisplay">00:00:00</div>
+      <label class="focus-capsule-duration">Session length
+        <select id="timerDuration" aria-label="Study session length in minutes">
+          <option value="15">15 minutes</option><option value="25" selected>25 minutes</option>
+          <option value="45">45 minutes</option><option value="60">60 minutes</option>
+        </select>
+      </label>
+      <div class="focus-capsule-time" id="timerDisplay" aria-live="off">00:25:00</div>
 
       <div class="focus-capsule-actions">
-        <button class="focus-capsule-button" type="button" id="timerPauseButton">Pause</button>
-        <button class="focus-capsule-button" type="button" id="timerStartButton">Resume</button>
-        <button class="focus-capsule-button" type="button" id="timerStopButton">Stop</button>
-        <button class="focus-capsule-button" type="button" id="focusCapsuleHideButton">Hide</button>
+        <button class="focus-capsule-button" type="button" id="timerStartButton">Start</button>
+        <button class="focus-capsule-button" type="button" id="timerPauseButton" hidden>Pause</button>
+        <button class="focus-capsule-button" type="button" id="timerStopButton" hidden>Stop</button>
+        <button class="focus-capsule-button" type="button" id="timerResetButton">Reset</button>
       </div>
     </div>
   </div>
@@ -2107,6 +2174,55 @@ body.study-planner-open {
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js"></script>
   <script>
     const currentChatId={{ chat_id }};
+    const lessonContext = {{ lesson_context|tojson }};
+    const currentUserEmail = {{ current_user_email|tojson }};
+    const initialTimerGoalId = {{ timer_goal_id|tojson }};
+
+    (function initWhiteboard() {
+      const canvas = document.getElementById("whiteboardCanvas");
+      const panel = document.getElementById("whiteboardPanel");
+      const messagesView = document.getElementById("messages");
+      const composerView = document.querySelector(".composer-wrap");
+      const tutorButton = document.getElementById("tutorModeButton");
+      const boardButton = document.getElementById("whiteboardModeButton");
+      const status = document.getElementById("whiteboardStatus");
+      const ctx = canvas.getContext("2d");
+      let items = [], undoStack = [], redoStack = [], activeTool = "pen", start = null, draft = null;
+      const colors = { black: "#20202a", blue: "#2463eb", green: "#138a52", orange: "#e87918", purple: "#8248d8", red: "#d53e56" };
+      const snapshot = () => JSON.parse(JSON.stringify(items));
+      function remember() { undoStack.push(snapshot()); if (undoStack.length > 60) undoStack.shift(); redoStack = []; }
+      function resize() {
+        const box = canvas.getBoundingClientRect(); if (!box.width || !box.height) return;
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+        canvas.width = Math.round(box.width * dpr); canvas.height = Math.round(box.height * dpr);
+        ctx.setTransform(canvas.width / 1000, 0, 0, canvas.height / 1000, 0, 0); draw();
+      }
+      function drawOne(o) {
+        const color = colors[o.color] || (o.type === "freehand" ? "#20202a" : "#2463eb");
+        ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.lineJoin = "round";
+        if (o.type === "text") { ctx.font = "bold 25px system-ui, sans-serif"; ctx.fillText(o.text, o.x, o.y, Math.max(120, 1000-o.x)); }
+        else if (o.type === "rect") ctx.strokeRect(o.x, o.y, o.width, o.height);
+        else if (o.type === "circle") { ctx.beginPath(); ctx.ellipse(o.x+o.width/2, o.y+o.height/2, o.width/2, o.height/2, 0, 0, Math.PI*2); ctx.stroke(); }
+        else if (o.type === "line" || o.type === "arrow") {
+          ctx.beginPath(); ctx.moveTo(o.x, o.y); ctx.lineTo(o.x2, o.y2); ctx.stroke();
+          if (o.type === "arrow") { const a=Math.atan2(o.y2-o.y,o.x2-o.x), n=20; ctx.beginPath(); ctx.moveTo(o.x2,o.y2); ctx.lineTo(o.x2-n*Math.cos(a-.55),o.y2-n*Math.sin(a-.55)); ctx.moveTo(o.x2,o.y2); ctx.lineTo(o.x2-n*Math.cos(a+.55),o.y2-n*Math.sin(a+.55)); ctx.stroke(); }
+        } else if (o.type === "freehand" && o.points.length) { ctx.beginPath(); ctx.moveTo(o.points[0].x,o.points[0].y); o.points.slice(1).forEach(p=>ctx.lineTo(p.x,p.y)); ctx.stroke(); }
+      }
+      function draw() { ctx.clearRect(0,0,1000,1000); items.forEach(drawOne); if (draft) drawOne(draft); }
+      function point(event) { const r=canvas.getBoundingClientRect(); return {x:Math.max(0,Math.min(1000,Math.round((event.clientX-r.left)*1000/r.width))),y:Math.max(0,Math.min(1000,Math.round((event.clientY-r.top)*1000/r.height)))}; }
+      function setMode(board) { panel.hidden=!board; messagesView.hidden=board; composerView.hidden=board; tutorButton.setAttribute("aria-pressed",String(!board)); boardButton.setAttribute("aria-pressed",String(board)); if(board) requestAnimationFrame(resize); }
+      tutorButton.addEventListener("click",()=>setMode(false)); boardButton.addEventListener("click",()=>setMode(true));
+      document.querySelectorAll("[data-board-tool]").forEach(button=>button.addEventListener("click",()=>{activeTool=button.dataset.boardTool;document.querySelectorAll("[data-board-tool]").forEach(b=>b.classList.toggle("is-active",b===button));}));
+      canvas.addEventListener("pointerdown",event=>{event.preventDefault();canvas.setPointerCapture(event.pointerId);start=point(event);if(activeTool==="text"){const text=window.prompt("Text to add to the whiteboard:");if(text&&text.trim()){remember();items.push({type:"text",x:start.x,y:start.y,text:text.trim().slice(0,240),color:"black"});draw();}start=null;return;}if(activeTool==="eraser"){remember();let nearest=-1,dist=65;items.forEach((o,i)=>{const d=Math.hypot((o.x||0)-start.x,(o.y||0)-start.y);if(d<dist){nearest=i;dist=d;}});if(nearest>=0)items.splice(nearest,1);draw();start=null;return;}if(activeTool==="pen"){remember();draft={type:"freehand",points:[start]};}else draft={type:activeTool,x:start.x,y:start.y,x2:start.x,y2:start.y,width:1,height:1,color:"blue"};});
+      canvas.addEventListener("pointermove",event=>{if(!start||!draft)return;const p=point(event);if(activeTool==="pen")draft.points.push(p);else if(activeTool==="line"||activeTool==="arrow"){draft.x=start.x;draft.y=start.y;draft.x2=p.x;draft.y2=p.y;}else{draft.x=Math.min(start.x,p.x);draft.y=Math.min(start.y,p.y);draft.width=Math.max(2,Math.abs(p.x-start.x));draft.height=Math.max(2,Math.abs(p.y-start.y));}draw();});
+      function finish(){if(draft){if(draft.type!=="freehand")remember();items.push(draft);draft=null;draw();}start=null;}
+      canvas.addEventListener("pointerup",finish);canvas.addEventListener("pointercancel",finish);
+      document.getElementById("boardUndo").addEventListener("click",()=>{if(!undoStack.length)return;redoStack.push(snapshot());items=undoStack.pop();draw();});
+      document.getElementById("boardRedo").addEventListener("click",()=>{if(!redoStack.length)return;undoStack.push(snapshot());items=redoStack.pop();draw();});
+      document.getElementById("boardClear").addEventListener("click",()=>{if(!items.length)return;remember();items=[];draw();});
+      new ResizeObserver(resize).observe(canvas.parentElement); window.addEventListener("resize",resize);
+      document.getElementById("whiteboardAskForm").addEventListener("submit",async event=>{event.preventDefault();const input=document.getElementById("whiteboardPrompt"),button=document.getElementById("whiteboardAskButton"),prompt=input.value.trim();if(!prompt||button.disabled)return;button.disabled=true;status.classList.remove("error");status.textContent="Creating a visual explanation…";try{const response=await fetch("/api/whiteboard/visualize",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt,goal_id:lessonContext?lessonContext.goal_id:null,task_id:lessonContext?lessonContext.task_id:null})});const data=await response.json().catch(()=>({}));if(!response.ok||!data.success||!Array.isArray(data.objects))throw new Error(data.message||"The visual explanation could not be created.");remember();items=items.concat(data.objects);draw();input.value="";status.textContent="Visual explanation added to the board.";}catch(error){status.textContent=error.message||"Whiteboard request failed. Please retry.";status.classList.add("error");}finally{button.disabled=false;}});
+    })();
 
     const sidebar = document.getElementById("sidebar");
     const sidebarOverlay = document.getElementById("sidebarOverlay");
@@ -2167,16 +2283,21 @@ body.study-planner-open {
     const focusCapsuleIcon = document.getElementById("focusCapsuleIcon");
     const focusCapsuleTitle = document.getElementById("focusCapsuleTitle");
     const focusCapsuleSubtitle = document.getElementById("focusCapsuleSubtitle");
-    const focusCapsuleHideButton = document.getElementById("focusCapsuleHideButton");
     const timerDisplay = document.getElementById("timerDisplay");
+    const timerDurationInput = document.getElementById("timerDuration");
     const timerIndicator = document.getElementById("timerIndicator");
     const timerStartButton = document.getElementById("timerStartButton");
     const timerPauseButton = document.getElementById("timerPauseButton");
     const timerStopButton = document.getElementById("timerStopButton");
+    const timerResetButton = document.getElementById("timerResetButton");
 
     let isSending = false;
     let selectedDifficulty = "Easy";
-    let timerSeconds = 0;
+    let timerDurationMinutes = 25;
+    let timerSeconds = 25 * 60;
+    let timerDeadlineMs = null;
+    let timerSessionId = null;
+    let timerGoalId = initialTimerGoalId;
     let timerInterval = null;
     let timerState = "stopped";
     let selectedExamDifficulty = "Easy";
@@ -2440,7 +2561,9 @@ function keepStudyPlannerFocus(event) {
           },
           body: JSON.stringify({
             prompt: message,
-            chat_id: currentChatId
+            chat_id: currentChatId,
+            goal_id: lessonContext ? lessonContext.goal_id : null,
+            task_id: lessonContext ? lessonContext.task_id : null
           })
         });
 
@@ -2671,79 +2794,123 @@ function keepStudyPlannerFocus(event) {
       focusCapsuleIcon.textContent = capsuleState.icon;
       focusCapsuleLabel.textContent = capsuleState.label;
       focusCapsuleTitle.textContent = capsuleState.title;
-      focusCapsuleSubtitle.textContent = capsuleState.subtitle;
-      focusCapsuleValue.textContent = stateName === "timer" ? formatTimer(timerSeconds) : capsuleState.subtitle;
+      focusCapsuleSubtitle.textContent = "Countdown timer";
+      focusCapsuleValue.textContent = formatTimer(timerSeconds);
     }
 
+    function timerStorageKey() { return "ekaTimerSession:" + currentUserEmail; }
+    function makeTimerSessionId() {
+      return window.crypto && crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).slice(2));
+    }
+    function persistTimer() {
+      if (!currentUserEmail) return;
+      try {
+        localStorage.setItem(timerStorageKey(), JSON.stringify({
+          durationMinutes: timerDurationMinutes, remainingSeconds: timerSeconds,
+          state: timerState, deadlineMs: timerDeadlineMs, sessionId: timerSessionId,
+          goalId: timerGoalId, savedAt: Date.now()
+        }));
+      } catch (_) { setStatus("Timer state could not be saved in this browser.", true); }
+    }
+    function clearTimerInterval() {
+      if (timerInterval !== null) window.clearInterval(timerInterval);
+      timerInterval = null;
+    }
     function renderTimer() {
-      const formattedTime = formatTimer(timerSeconds);
-      timerDisplay.textContent = formattedTime;
-      if (focusCapsule.dataset.state === "timer") {
-        focusCapsuleValue.textContent = formattedTime;
-      }
+      timerDisplay.textContent = formatTimer(timerSeconds);
+      if (focusCapsule.dataset.state === "timer") focusCapsuleValue.textContent = formatTimer(timerSeconds);
       timerIndicator.classList.toggle("running", timerState === "running");
       timerIndicator.classList.toggle("paused", timerState === "paused");
-      const running = timerState === "running";
-      const paused = timerState === "paused";
-      timerStartButton.hidden = running || paused;
-      timerPauseButton.hidden = timerState === "stopped";
-      timerPauseButton.textContent = paused ? "Resume" : "Pause";
+      timerStartButton.hidden = timerState === "running" || timerState === "complete";
+      timerStartButton.textContent = timerState === "paused" ? "Resume" : timerState === "complete_pending" ? "Retry save" : "Start";
+      timerPauseButton.hidden = timerState !== "running";
+      timerStopButton.hidden = timerState !== "running" && timerState !== "paused";
+      timerDurationInput.disabled = timerState === "running" || timerState === "paused" || timerState === "complete_pending";
     }
-
-    function startTimer() {
-      if (timerInterval) {
+    function updateTimerFromDeadline() {
+      if (timerState !== "running" || !timerDeadlineMs) return;
+      timerSeconds = Math.max(0, Math.ceil((timerDeadlineMs - Date.now()) / 1000));
+      if (timerSeconds <= 0) { void finishTimer(); return; }
+      renderTimer();
+    }
+    async function saveCompletedTimer() {
+      if (!timerSessionId) timerSessionId = makeTimerSessionId();
+      if (!timerGoalId) {
+        timerState = "complete_pending"; persistTimer(); renderTimer();
+        setStatus("Timer finished. Choose a study goal before saving this session.", true);
         return;
       }
-
-      renderFocusCapsuleState("timer");
-      focusCapsule.classList.remove("is-hidden");
-      timerState = "running";
-      renderTimer();
-
-      timerInterval = window.setInterval(function () {
-        timerSeconds += 1;
-        renderTimer();
-      }, 1000);
-    }
-
-    function pauseTimer() {
-      if (timerState === "paused") {
-        startTimer();
-        return;
-      }
-      if (timerInterval) {
-        window.clearInterval(timerInterval);
-        timerInterval = null;
-      }
-
-      timerState = "paused";
-      renderTimer();
-    }
-
-    async function stopTimer() {
-      const secondsToSave = timerSeconds;
-
-      if (timerInterval) {
-        window.clearInterval(timerInterval);
-        timerInterval = null;
-      }
-
-      timerSeconds = 0;
-      timerState = "stopped";
-      renderTimer();
-
       try {
-        await fetch("/save_timer", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            seconds: secondsToSave
-          })
+        const saved = await requestJSON("/api/study-session", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ goal_id: timerGoalId, minutes: timerDurationMinutes, session_id: timerSessionId })
         });
+        if (!saved.success) throw new Error(saved.message || "Study session could not be saved.");
+        timerState = "complete"; persistTimer(); renderTimer();
+        setStatus("Study session completed and saved.", false);
       } catch (error) {
-        setStatus("Study timer could not be saved.", true);
+        timerState = "complete_pending"; persistTimer(); renderTimer();
+        setStatus(error.message || "Study session could not be saved. Use Retry save.", true);
+      }
+    }
+    async function finishTimer() {
+      clearTimerInterval();
+      timerSeconds = 0; timerDeadlineMs = null; timerState = "complete_pending";
+      persistTimer(); renderTimer();
+      await saveCompletedTimer();
+    }
+    function startTimer() {
+      if (timerState === "running") return;
+      if (timerState === "complete_pending") { void saveCompletedTimer(); return; }
+      if (timerState === "complete") return;
+      renderFocusCapsuleState("timer");
+      if (timerState === "stopped" && timerSeconds <= 0) timerSeconds = timerDurationMinutes * 60;
+      if (!timerSessionId) timerSessionId = makeTimerSessionId();
+      timerGoalId = Number(document.getElementById("plannerDashboard").dataset.selectedGoalId) || timerGoalId;
+      timerDeadlineMs = Date.now() + timerSeconds * 1000;
+      timerState = "running"; persistTimer(); renderTimer();
+      clearTimerInterval();
+      timerInterval = window.setInterval(updateTimerFromDeadline, 250);
+    }
+    function pauseTimer() {
+      if (timerState !== "running") return;
+      timerSeconds = Math.max(0, Math.ceil((timerDeadlineMs - Date.now()) / 1000));
+      clearTimerInterval(); timerDeadlineMs = null;
+      if (timerSeconds === 0) { timerState = "complete_pending"; persistTimer(); renderTimer(); void saveCompletedTimer(); return; }
+      timerState = "paused"; persistTimer(); renderTimer();
+    }
+    function stopTimer() {
+      if (timerState === "running") timerSeconds = Math.max(0, Math.ceil((timerDeadlineMs - Date.now()) / 1000));
+      clearTimerInterval(); timerDeadlineMs = null; timerState = "stopped"; timerSessionId = null;
+      persistTimer(); renderTimer();
+    }
+    function resetTimer() {
+      clearTimerInterval(); timerDeadlineMs = null; timerSessionId = null;
+      timerDurationMinutes = Math.max(1, Math.min(180, Number(timerDurationInput.value) || 25));
+      timerSeconds = timerDurationMinutes * 60; timerState = "stopped";
+      persistTimer(); renderTimer();
+    }
+    function restoreTimerState() {
+      timerDurationMinutes = Math.max(1, Math.min(180, Number(timerDurationInput.value) || 25));
+      timerSeconds = timerDurationMinutes * 60;
+      try {
+        const saved = JSON.parse(localStorage.getItem(timerStorageKey()) || "null");
+        if (!saved) return;
+        timerDurationMinutes = Math.max(1, Math.min(180, Number(saved.durationMinutes) || 25));
+        timerDurationInput.value = String(timerDurationMinutes);
+        timerSeconds = Math.max(0, Number(saved.remainingSeconds) || 0);
+        timerSessionId = saved.sessionId || null;
+        timerGoalId = saved.goalId || initialTimerGoalId;
+        timerState = ["running", "paused", "stopped", "complete_pending", "complete"].includes(saved.state) ? saved.state : "stopped";
+        timerDeadlineMs = timerState === "running" ? Number(saved.deadlineMs) || null : null;
+        if (timerState === "running") {
+          updateTimerFromDeadline();
+          if (timerState === "running") timerInterval = window.setInterval(updateTimerFromDeadline, 250);
+        } else if (timerState === "complete_pending") {
+          void saveCompletedTimer();
+        }
+      } catch (_) {
+        localStorage.removeItem(timerStorageKey());
       }
     }
 
@@ -3052,9 +3219,9 @@ document.addEventListener("keydown", keepStudyPlannerFocus);
     timerStartButton.addEventListener("click", startTimer);
     timerPauseButton.addEventListener("click", pauseTimer);
     timerStopButton.addEventListener("click", stopTimer);
-    focusCapsuleHideButton.addEventListener("click", function () {
-      focusCapsule.classList.add("is-hidden");
-      setActiveSidebarItem("home");
+    timerResetButton.addEventListener("click", resetTimer);
+    timerDurationInput.addEventListener("change", function () {
+      if (timerState === "stopped") resetTimer();
     });
 
     window.addEventListener("resize", function () {
@@ -3066,6 +3233,7 @@ document.addEventListener("keydown", keepStudyPlannerFocus);
     scrollToBottom();
     autoResizeTextarea();
     renderFocusCapsuleState("timer");
+    restoreTimerState();
     renderTimer();
     /* ==========================
    STUDY PLANNER ENGINE PART 1
@@ -3662,7 +3830,7 @@ if(plannerDate){
       const history = Array.isArray(data.history) ? data.history.filter((entry) => entry && /^\d{4}-\d{2}-\d{2}$/.test(entry.date) && Number.isFinite(Number(entry.completed))).map((entry) => ({ date: entry.date, completed: Math.max(0, Number(entry.completed) || 0) })) : [];
       const nextTask = tasks.find((task) => task.status === "pending");
       let pendingRetryAssigned = false;
-      return { id: String(data.id), serverId: data.id, name: cleanText(data.goal_name || data.goal || data.name), targetDate: data.target_date || data.targetDate || "", dailyTime: data.daily_hours || data.dailyTime || "", subjects: Array.isArray(data.subjects) ? data.subjects : String(data.subjects || "").split(",").filter(Boolean), weakSubjects: Array.isArray(data.weak_subjects || data.weakSubjects) ? (data.weak_subjects || data.weakSubjects) : String(data.weak_subjects || data.weakSubjects || "").split(",").filter(Boolean), roadmap: roadmapData ? "Saved generated roadmap" : "Roadmap pending", roadmapData: roadmapData || null, archived: data.status === "archived", xp: Number(data.xp) || 0, streak: Math.max(0, Number(data.streak) || 0), tasks: tasks.map((task) => { const syncError = Boolean(data.secondary_effects_pending) && !pendingRetryAssigned; pendingRetryAssigned = pendingRetryAssigned || syncError; return { id: String(task.id), serverId: task.id, text: task.title, date: task.due_date, done: task.status === "completed", isToday: Boolean(nextTask && task.id === nextTask.id), syncError, syncTarget: task.status === "completed" }; }), completedTasks: tasks.filter((task) => task.status === "completed").length, history };
+      return { id: String(data.id), serverId: data.id, name: cleanText(data.goal_name || data.goal || data.name), targetDate: data.target_date || data.targetDate || "", dailyTime: data.daily_time_label || data.daily_hours || data.dailyTime || "", roadmapIntensity: data.roadmap_intensity || "Balanced", subjects: Array.isArray(data.subjects) ? data.subjects : String(data.subjects || "").split(",").filter(Boolean), weakSubjects: Array.isArray(data.weak_subjects || data.weakSubjects) ? (data.weak_subjects || data.weakSubjects) : String(data.weak_subjects || data.weakSubjects || "").split(",").filter(Boolean), roadmap: roadmapData ? "Saved generated roadmap" : "Roadmap pending", roadmapData: roadmapData || null, archived: data.status === "archived", xp: Number(data.xp) || 0, streak: Math.max(0, Number(data.streak) || 0), tasks: tasks.map((task) => { const syncError = Boolean(data.secondary_effects_pending) && !pendingRetryAssigned; pendingRetryAssigned = pendingRetryAssigned || syncError; return { id: String(task.id), serverId: task.id, text: task.title, date: task.due_date, done: task.status === "completed", isToday: Boolean(nextTask && task.id === nextTask.id), syncError, syncTarget: task.status === "completed" }; }), completedTasks: tasks.filter((task) => task.status === "completed").length, history };
     }
     function active() { return state.goals.find((goal) => goal.id === state.activeId) || null; }
     function save() { /* Goal/task state is server-authoritative; never persist a local override. */ }
@@ -3685,7 +3853,7 @@ if(plannerDate){
       const activeGoals = state.goals.filter((item) => !item.archived), archivedGoals = state.goals.filter((item) => item.archived);
       function addGoalGroup(label, items) { if (!items.length) return; ui.goals.append(el("h3", "planner-section-title", label)); items.forEach((item) => { const row = button("", "planner-goal-item" + (item.id === goal.id ? " is-active" : ""), () => { state.activeId = item.id; render(); }); row.append(el("span", "", item.name), el("span", "planner-goal-meta", level(item) + " · " + item.xp + " XP")); ui.goals.append(row); }); }
       addGoalGroup("Active goals", activeGoals); addGoalGroup("Archived goals", archivedGoals);
-      const focus = el("div", ""); focus.append(el("strong", "", stats.items.find((task) => !task.done)?.text || "Plan your next focused task"), el("p", "planner-empty", goal.weakSubjects.length ? "Smart suggestion: review " + goal.weakSubjects[0] + " before moving forward." : "Add a weak subject in Edit goal for a personalised suggestion.")); const actions = el("div", "planner-inline-actions"); actions.append(button("Edit goal", "planner-action", () => openWizard(goal))); if (!goal.roadmapData) actions.append(button("Retry roadmap", "planner-action", () => retryRoadmap(goal))); actions.append(button(goal.archived ? "Restore goal" : "Archive goal", "planner-action", async () => { await setGoalArchived(goal, !goal.archived); }), button("Delete", "planner-action danger", async () => { if (confirm("Archive this goal and keep its task history?")) await setGoalArchived(goal, true); })); focus.append(actions); ui.focus.append(focus);
+      const focus = el("div", ""); focus.append(el("strong", "", stats.items.find((task) => !task.done)?.text || "Plan your next focused task"), el("p", "planner-empty", goal.weakSubjects.length ? "Smart suggestion: review " + goal.weakSubjects[0] + " before moving forward." : "Add a weak subject in Edit goal for a personalised suggestion.")); const actions = el("div", "planner-inline-actions"); actions.append(button("Edit goal", "planner-action", () => openWizard(goal))); if (!goal.roadmapData) actions.append(button("Retry roadmap", "planner-action", () => retryRoadmap(goal))); actions.append(button(goal.archived ? "Restore goal" : "Archive goal", "planner-action", async () => { await setGoalArchived(goal, !goal.archived); }), button("Delete", "planner-action danger", async () => { if (confirm("Archive this goal and keep its task history?")) await setGoalArchived(goal, true); })); const lessonTask = goal.tasks.find((task) => !task.done); if (lessonTask) actions.append(button("Start this task", "planner-action primary", () => { window.location.href = "/new_chat?goal_id=" + encodeURIComponent(goal.serverId) + "&task_id=" + encodeURIComponent(lessonTask.serverId); })); focus.append(actions); ui.focus.append(focus);
       if (!stats.items.length) ui.tasks.append(el("p", "planner-empty", "No daily tasks yet. They reset automatically tomorrow without affecting long-term progress."));
       goal.tasks.forEach((task) => { const row = el("div", "planner-task" + (task.done ? " is-complete" : "")); const label = el("label"); const check = document.createElement("input"); check.type = "checkbox"; check.checked = Boolean(task.done); check.disabled = Boolean(task.busy); check.addEventListener("change", () => { check.checked = Boolean(task.done); setTaskCompletion(goal, task, !task.done); }); label.append(check, el("span", "planner-task-name", task.text)); row.append(label); if (task.syncError) row.append(button("Retry save", "planner-action", () => retryTaskEffects(goal, task))); ui.tasks.append(row); });
       const plan = [["Current week", goal.roadmap || "Balanced roadmap"], ["Current day", stats.total ? "Complete today’s daily tracker" : "Set today’s first task"], ["Remaining", daysLeft(goal) + " to target date"]]; plan.forEach(([name, detail]) => { const item = el("div", "planner-timeline-item"); item.append(el("strong", "", name), el("span", "", detail)); ui.roadmap.append(item); });
@@ -3696,7 +3864,7 @@ if(plannerDate){
     function resetWizard(goal) { const data = goal || { goal:"", targetDate:"", dailyTime:"", subjects:[], weakSubjects:[], roadmap:"" }; $("plannerGoal").value = data.name || data.goal || ""; $("plannerTargetDate").value = data.targetDate || ""; document.querySelectorAll("#plannerDailyTime [data-value], #plannerSubjects [data-value], #plannerWeakSubjects [data-value], #plannerRoadmap [data-value]").forEach((node) => { const selected = node.closest("#plannerDailyTime") ? data.dailyTime === node.dataset.value : node.closest("#plannerSubjects") ? (data.subjects || []).includes(node.dataset.value) : node.closest("#plannerWeakSubjects") ? (data.weakSubjects || []).includes(node.dataset.value) : data.roadmap === node.dataset.value; node.classList.toggle("is-selected", selected); }); modal.dataset.editId = goal && goal.serverId ? goal.id : ""; }
     function openWizard(goal) { dashboard.classList.remove("is-open"); dashboard.dataset.open = ""; resetWizard(goal); currentPlannerStep = 1; showPlannerStep(1); modal.classList.add("is-open"); document.body.classList.add("study-planner-open"); setTimeout(() => $("plannerGoal").focus(), 0); }
     function wizardData() { return { goal: cleanText($("plannerGoal").value), targetDate: $("plannerTargetDate").value, dailyTime: document.querySelector("#plannerDailyTime .is-selected")?.dataset.value || "", subjects: Array.from(document.querySelectorAll("#plannerSubjects .is-selected"), (node) => node.dataset.customSubject || node.dataset.value), weakSubjects: Array.from(document.querySelectorAll("#plannerWeakSubjects .is-selected"), (node) => node.dataset.customSubject || node.dataset.value), roadmap: document.querySelector("#plannerRoadmap .is-selected")?.dataset.value || "Balanced" }; }
-    async function submitGoal(event) { event.preventDefault(); event.stopImmediatePropagation(); if (submitting) return; const data = wizardData(); if (!data.goal) { $("plannerGoal").focus(); return; } if (!data.targetDate || data.targetDate <= today()) { $("plannerTargetDate").focus(); return; } submitting = true; const submitButton = $("createPlannerButton"); if (submitButton) submitButton.disabled = true; setStatus("Saving goal…", false); try { const existing = state.goals.find((item) => item.id === modal.dataset.editId) || null; if (existing && existing.serverId) { await requestJSON("/api/goal/" + existing.serverId, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal_name: data.goal, target_date: data.targetDate, daily_hours: data.dailyTime, subjects: data.subjects.join(","), weak_subjects: data.weakSubjects.join(","), roadmap: existing.roadmapData ? JSON.stringify(existing.roadmapData) : "" }) }); } else { const createdData = await requestJSON("/api/goals", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal_name: data.goal, target_date: data.targetDate, daily_hours: data.dailyTime, subjects: data.subjects.join(","), weak_subjects: data.weakSubjects.join(","), roadmap: "" }) }); try { await requestJSON("/api/generate-roadmap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal_id: createdData.goal_id }) }); } catch (error) { await loadBackendPlanner(createdData.goal_id); dashboard.dataset.open = "true"; render(); setStatus("Goal saved, but roadmap generation failed. Use Retry roadmap to try again.", true); return; } } await loadBackendPlanner(); modal.classList.remove("is-open", "is-closing"); document.body.classList.remove("study-planner-open"); dashboard.dataset.open = "true"; render(); setStatus("Goal saved.", false); } catch (error) { setStatus(error.message || "Goal could not be saved. Please retry.", true); } finally { submitting = false; if (submitButton) submitButton.disabled = false; } }
+    async function submitGoal(event) { event.preventDefault(); event.stopImmediatePropagation(); if (submitting) return; const data = wizardData(); if (!data.goal) { $("plannerGoal").focus(); return; } if (!data.targetDate || data.targetDate <= today()) { $("plannerTargetDate").focus(); return; } submitting = true; const submitButton = $("createPlannerButton"); if (submitButton) submitButton.disabled = true; setStatus("Saving goal…", false); try { const existing = state.goals.find((item) => item.id === modal.dataset.editId) || null; if (existing && existing.serverId) { await requestJSON("/api/goal/" + existing.serverId, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal_name: data.goal, target_date: data.targetDate, daily_hours: data.dailyTime, daily_time_label: data.dailyTime, roadmap_intensity: data.roadmap, subjects: data.subjects.join(","), weak_subjects: data.weakSubjects.join(","), roadmap: existing.roadmapData ? JSON.stringify(existing.roadmapData) : "" }) }); } else { const createdData = await requestJSON("/api/goals", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal_name: data.goal, target_date: data.targetDate, daily_hours: data.dailyTime, daily_time_label: data.dailyTime, roadmap_intensity: data.roadmap, subjects: data.subjects.join(","), weak_subjects: data.weakSubjects.join(","), roadmap: "" }) }); try { await requestJSON("/api/generate-roadmap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal_id: createdData.goal_id }) }); } catch (error) { await loadBackendPlanner(createdData.goal_id); dashboard.dataset.open = "true"; render(); setStatus("Goal saved, but roadmap generation failed. Use Retry roadmap to try again.", true); return; } } await loadBackendPlanner(); modal.classList.remove("is-open", "is-closing"); document.body.classList.remove("study-planner-open"); dashboard.dataset.open = "true"; render(); setStatus("Goal saved.", false); } catch (error) { setStatus(error.message || "Goal could not be saved. Please retry.", true); } finally { submitting = false; if (submitButton) submitButton.disabled = false; } }
     $("plannerCreateGoal").addEventListener("click", () => openWizard(null)); $("plannerDashboardClose").addEventListener("click", () => { dashboard.classList.remove("is-open"); dashboard.dataset.open = ""; });
     $("studyPlannerButton").addEventListener("click", (event) => { event.stopImmediatePropagation(); closeSidebar(); dashboard.dataset.open = "true"; loadBackendPlanner(); render(); }, true); $("createPlannerButton").addEventListener("click", submitGoal, true);
     document.addEventListener("keydown", (event) => { if (event.key === "Escape" && dashboard.classList.contains("is-open")) $("plannerDashboardClose").click(); });
