@@ -3,3 +3,4 @@ python-dotenv
 google-genai
 Authlib
 gunicorn
+psycopg[binary]>=3.2,<4
